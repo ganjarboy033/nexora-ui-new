@@ -51,7 +51,10 @@ const SearchResultCard: React.FC<{
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') onOpen();
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onOpen();
+        }
       }}
       className="group text-left rounded-xl border border-[var(--nx-border)] bg-[var(--nx-surface)] overflow-hidden hover:border-[var(--nx-primary)] transition-colors flex flex-col cursor-pointer"
     >

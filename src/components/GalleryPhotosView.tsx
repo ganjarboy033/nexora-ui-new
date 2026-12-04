@@ -57,10 +57,17 @@ const MemoryCard: React.FC<{
   const thumb = useValidatedThumbnail(item, true, updateItemMediaMeta);
 
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       onClick={onOpen}
-      className="relative w-36 h-40 sm:w-44 sm:h-44 rounded-2xl overflow-hidden shrink-0 border border-[var(--nx-border)] bg-[#24222B] text-left group shadow-xs"
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onOpen();
+        }
+      }}
+      className="relative w-36 h-40 sm:w-44 sm:h-44 rounded-2xl overflow-hidden shrink-0 border border-[var(--nx-border)] bg-[#24222B] text-left group shadow-xs cursor-pointer"
     >
       {thumb.thumbUrl ? (
         <img
@@ -79,7 +86,7 @@ const MemoryCard: React.FC<{
         <div className="text-[12.5px] font-bold leading-tight truncate">{title}</div>
         <div className="text-[10px] text-white/75 truncate mt-0.5">{subtitle}</div>
       </div>
-    </button>
+    </div>
   );
 };
 
