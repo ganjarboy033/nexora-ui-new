@@ -1,0 +1,72 @@
+name: Build Nexora Cloud Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Web Dependencies & Build Compact Web Bundle
+        run: |
+          npm ci
+          npm run build
+          rm -rf dist/assets/aistudio
+
+      - name: Initialize Capacitor Android Project
+        run: |
+          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Enable R8 Minification & Resource Shrinking for Small APK
+        run: |
+          node -e '
+            const fs = require("fs");
+            const file = "android/app/build.gradle";
+            let gradle = fs.readFileSync(file, "utf8");
+            gradle = gradle.replace(/minifyEnabled\s+false/g, "minifyEnabled true\n            shrinkResources true\n            signingConfig signingConfigs.debug");
+            fs.writeFileSync(file, gradle, "utf8");
+          '
+
+      - name: Build Signed Compact APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Collect & Show APK Size
+        run: |
+          mkdir -p apk-output
+          find android/app/build/outputs/apk -name "*.apk" -exec cp {} apk-output/nexora-cloud-release.apk \;
+          ls -lh apk-output/
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexora-cloud-apk
+          path: apk-output/nexora-cloud-release.apk
+          retention-days: 30

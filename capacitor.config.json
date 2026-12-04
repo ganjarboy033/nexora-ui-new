@@ -1,0 +1,12 @@
+{
+  "appId": "com.nexoracloud.app",
+  "appName": "Nexora Cloud",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#faf8fe"
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
