@@ -111,6 +111,10 @@ export interface NxItem {
   uploadedLocations?: string[];
   presenceState?: ItemPresenceState;
   inSafeVault?: boolean;
+  // Real Android native references (MediaStore content:// & TDLib IDs)
+  contentUri?: string;
+  tdFileId?: number;
+  tdMessageId?: number;
 }
 
 export interface ChannelIndexRecord {
@@ -221,6 +225,7 @@ export type TdAuthStep =
   | 'WaitCode'
   | 'WaitPassword'
   | 'WaitQr'
+  | 'WaitRegistration'
   | 'Ready';
 
 export interface TdAuthSession {
@@ -230,6 +235,26 @@ export interface TdAuthSession {
   phone: string;
   activeChatId: number;
   activeChatTitle: string;
+  qrLink?: string;
+  passwordHint?: string;
+  error?: string;
+  nativeLinked?: boolean;
+}
+
+export interface DeviceStorageVolume {
+  id: string;
+  label: string;
+  kind: string;
+  totalBytes?: number;
+  availableBytes?: number;
+  usedBytes?: number;
+}
+
+export interface DeviceStorageStats {
+  internalTotalBytes: number;
+  internalAvailableBytes: number;
+  internalUsedBytes: number;
+  volumes: DeviceStorageVolume[];
 }
 
 export interface TelegramAppConfig {

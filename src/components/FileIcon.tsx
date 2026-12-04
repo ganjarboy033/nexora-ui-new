@@ -12,8 +12,16 @@ import {
 } from 'lucide-react';
 import { MediaValidationStatus, NxItem, NxKind } from '../types/nexora';
 import { formatBytes, inferKind } from '../utils/theme';
-import { getBlob } from '../utils/nexoraStorage';
+import { getBlob, putBlob } from '../utils/nexoraStorage';
 import { validateAndCacheMedia } from '../utils/mediaValidator';
+import {
+  base64ToBlob,
+  convertNativeFileSrc,
+  deviceGetThumb,
+  deviceReadBytes,
+  isNativeAndroid,
+  tdDownloadFile,
+} from '../utils/nativeBridge';
 
 export const KindIcon: React.FC<{ kind: NxKind; className?: string }> = ({
   kind,
@@ -58,7 +66,43 @@ export function useBlobUrl(item: NxItem | null, enabled = true): string | null {
       if (blob) {
         objectUrl = URL.createObjectURL(blob);
         setUrl(objectUrl);
-      } else if (item.source === 'github' && item.remoteExtra) {
+        return;
+      }
+      if (item.contentUri && isNativeAndroid()) {
+        try {
+          if (item.sizeBytes > 0 && item.sizeBytes <= 18 * 1024 * 1024) {
+            const read = await deviceReadBytes(item.contentUri, 18 * 1024 * 1024);
+            if (!active) return;
+            const decoded = base64ToBlob(read.base64Data, item.mime || 'application/octet-stream');
+            objectUrl = URL.createObjectURL(decoded);
+            setUrl(objectUrl);
+            return;
+          }
+          setUrl(convertNativeFileSrc(item.contentUri));
+          return;
+        } catch {
+          if (!active) return;
+          setUrl(convertNativeFileSrc(item.contentUri));
+          return;
+        }
+      }
+      if (item.source === 'tdlib' && item.tdFileId && isNativeAndroid()) {
+        try {
+          const dl = await tdDownloadFile({
+            fileId: item.tdFileId,
+            fileName: item.name,
+            mimeType: item.mime,
+          });
+          if (!active) return;
+          if (dl.localPath) {
+            setUrl(convertNativeFileSrc(dl.localPath));
+            return;
+          }
+        } catch {
+          // fall through
+        }
+      }
+      if (item.source === 'github' && item.remoteExtra) {
         setUrl(item.remoteExtra);
       } else if (item.source === 'gphotos' && item.remoteExtra) {
         setUrl(item.remoteExtra);
@@ -124,8 +168,108 @@ export function useValidatedThumbnail(
     let activeUrl: string | null = null;
 
     const run = async () => {
-      const res = await validateAndCacheMedia(item, null, ac.signal);
+      const localBlob = await getBlob(item.id).catch(() => null);
       if (ac.signal.aborted) return;
+
+      // Fast native Android MediaStore thumbnail path when no browser Blob is cached
+      if (!localBlob && item.contentUri && isNativeAndroid()) {
+        const isDisguisedName = /\.(zip|rar|7z|tar|gz|apk)\.(mp4|mov|mkv|avi|jpg|png)$/i.test(
+          item.name
+        );
+        if (isDisguisedName) {
+          const disguisedMeta = {
+            mediaStatus: 'disguised_archive' as MediaValidationStatus,
+            detectedMime: 'application/zip',
+            detectedSignature: 'ZIP Disguised',
+          };
+          setState({
+            loading: false,
+            thumbUrl: null,
+            mediaStatus: disguisedMeta.mediaStatus,
+            detectedSignature: disguisedMeta.detectedSignature,
+            durationSec: item.durationSec,
+          });
+          if (onMetaResolved && item.mediaStatus !== disguisedMeta.mediaStatus) {
+            onMetaResolved(item.id, disguisedMeta);
+          }
+          return;
+        }
+
+        const kind = inferKind(item.mime, item.name);
+        if (kind === 'photo' || kind === 'video') {
+          try {
+            const thumb = await deviceGetThumb(item.contentUri, 360);
+            if (ac.signal.aborted) return;
+            if (thumb.dataUrl) {
+              const status: MediaValidationStatus =
+                kind === 'video' ? 'verified_video' : 'verified_photo';
+              setState({
+                loading: false,
+                thumbUrl: thumb.dataUrl,
+                mediaStatus: status,
+                detectedSignature: item.mime || kind,
+                durationSec: item.durationSec,
+              });
+              if (onMetaResolved && item.mediaStatus !== status) {
+                onMetaResolved(item.id, {
+                  mediaStatus: status,
+                  detectedMime: item.mime,
+                  detectedSignature: item.mime || kind,
+                  durationSec: item.durationSec,
+                  width: item.width,
+                  height: item.height,
+                });
+              }
+              return;
+            }
+          } catch {
+            // fallback to non_media below
+          }
+        }
+      }
+
+      const res = await validateAndCacheMedia(item, localBlob, ac.signal);
+      if (ac.signal.aborted) return;
+
+      // On native Android, if TDLib photo has tdFileId but no local cache yet and is small image, download once for thumbnail
+      if (
+        !res.thumbBlob &&
+        item.source === 'tdlib' &&
+        item.tdFileId &&
+        isNativeAndroid() &&
+        inferKind(item.mime, item.name) === 'photo' &&
+        item.sizeBytes > 0 &&
+        item.sizeBytes <= 6 * 1024 * 1024
+      ) {
+        try {
+          const dl = await tdDownloadFile({
+            fileId: item.tdFileId,
+            fileName: item.name,
+            mimeType: item.mime,
+          });
+          if (!ac.signal.aborted && dl.localPath) {
+            const srcUrl = convertNativeFileSrc(dl.localPath);
+            activeUrl = srcUrl;
+            setState({
+              loading: false,
+              thumbUrl: srcUrl,
+              mediaStatus: 'verified_photo',
+              detectedSignature: item.mime || 'image/jpeg',
+              durationSec: item.durationSec,
+            });
+            if (onMetaResolved && item.mediaStatus !== 'verified_photo') {
+              onMetaResolved(item.id, {
+                mediaStatus: 'verified_photo',
+                detectedMime: item.mime || 'image/jpeg',
+                detectedSignature: 'TDLib Image',
+              });
+            }
+            return;
+          }
+        } catch {
+          // keep default validated result
+        }
+      }
 
       if (res.thumbBlob && (res.mediaStatus === 'verified_photo' || res.mediaStatus === 'verified_video')) {
         activeUrl = URL.createObjectURL(res.thumbBlob);
@@ -156,6 +300,9 @@ export function useValidatedThumbnail(
           height: res.height,
         });
       }
+      if (localBlob && !item.sha256 && res.mediaStatus !== 'pending') {
+        void putBlob(item.id, localBlob).catch(() => undefined);
+      }
     };
 
     void run();
@@ -167,7 +314,7 @@ export function useValidatedThumbnail(
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item.id, enabled]);
+  }, [item.id, item.contentUri, item.tdFileId, enabled]);
 
   return state;
 }

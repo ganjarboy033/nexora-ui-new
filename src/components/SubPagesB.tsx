@@ -44,11 +44,10 @@ import { formatBytes, formatDateTime, NEXORA_ACCENT_PRESETS, sourceLabel } from 
 import { CredentialField } from './CredentialInputs';
 import { QrCodeBox } from './QrCodeBox';
 
-// 11. TELEGRAM LOGIN PAGE (LoginActivity.kt & TelegramAuthViewModel.kt)
+// 11. TELEGRAM LOGIN PAGE (LoginActivity.kt & TelegramAuthViewModel.kt - Native TDLib + Fallback)
 export const LoginPage: React.FC = () => {
   const {
     tdAuth,
-    setTdAuth,
     tgConfig,
     channels,
     selectChannel,
@@ -57,7 +56,16 @@ export const LoginPage: React.FC = () => {
     backendConfig,
     openPage,
     showToast,
-    addLog,
+    nativeAndroid,
+    startNativeTdlib,
+    submitTdPhone,
+    submitTdCode,
+    submitTdPassword,
+    requestTdQr,
+    registerTdUser,
+    syncTdChats,
+    logoutTdlib,
+    resetTdlibSession,
   } = useNexora();
 
   const [countryCode, setCountryCode] = useState('62');
@@ -71,10 +79,22 @@ export const LoginPage: React.FC = () => {
   );
   const [manualChat, setManualChat] = useState('');
   const [backendStatusText, setBackendStatusText] = useState('');
+  const [busyAuth, setBusyAuth] = useState(false);
 
-  const qrLoginUri = `tg://login?token=${btoa(
-    `${tgConfig.apiId || '31474812'}:${tgConfig.shortName || 'nexoracloud'}:${Date.now()}`
-  ).replace(/=+$/, '')}`;
+  // Sinkronkan tab login secara otomatis saat state AuthorizationState TDLib berubah
+  useEffect(() => {
+    if (tdAuth.step === 'WaitCode') setAuthTab('otp');
+    else if (tdAuth.step === 'WaitPassword') setAuthTab('2fa');
+    else if (tdAuth.step === 'WaitQr') setAuthTab('qr');
+    else if (tdAuth.step === 'WaitRegistration') setAuthTab('register');
+    else if (tdAuth.step === 'Ready') setAuthTab('target');
+  }, [tdAuth.step]);
+
+  const qrLoginUri =
+    tdAuth.qrLink ||
+    `tg://login?token=${btoa(
+      `${tgConfig.apiId || '31474812'}:${tgConfig.shortName || 'nexoracloud'}:${Date.now()}`
+    ).replace(/=+$/, '')}`;
 
   const checkBackendAuth = async () => {
     if (!backendConfig.baseUrl.trim()) {
@@ -93,7 +113,7 @@ export const LoginPage: React.FC = () => {
     }
   };
 
-  const handleSendPhone = (e: React.FormEvent) => {
+  const handleSendPhone = async (e: React.FormEvent) => {
     e.preventDefault();
     const digits = phoneInput.replace(/\D/g, '');
     if (digits.length < 7) {
@@ -101,74 +121,114 @@ export const LoginPage: React.FC = () => {
       return;
     }
     const full = `+${countryCode.replace(/\D/g, '')}${digits}`;
-    setTdAuth((prev) => ({ ...prev, step: 'WaitCode', phone: full }));
-    setAuthTab('otp');
-    addLog('INFO', `TDLib auth: WaitCode requested for ${full}`);
-    showToast(`Kode verifikasi dikirim ke ${full}.`);
+    setBusyAuth(true);
+    try {
+      await submitTdPhone(full);
+      setAuthTab('otp');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mengirim nomor ke TDLib.');
+    } finally {
+      setBusyAuth(false);
+    }
   };
 
-  const handleSubmitOtp = (e: React.FormEvent) => {
+  const handleSubmitOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (otpInput.trim().length < 4) {
       showToast('Masukkan kode OTP Telegram.');
       return;
     }
-    setTdAuth((prev) => ({
-      ...prev,
-      step: 'Ready',
-      displayName: prev.displayName || firstName || 'Pengguna Telegram',
-    }));
-    setAuthTab('target');
-    addLog('OK', 'TDLib session authorized.');
-    showToast('Sesi Telegram terhubung. Pilih target chat penyimpanan.');
+    setBusyAuth(true);
+    try {
+      await submitTdCode(otpInput.trim());
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Kode OTP ditolak TDLib.');
+    } finally {
+      setBusyAuth(false);
+    }
   };
 
-  const handleSubmit2Fa = (e: React.FormEvent) => {
+  const handleSubmit2Fa = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!passwordInput.trim()) return;
-    setTdAuth((prev) => ({
-      ...prev,
-      step: 'Ready',
-      displayName: prev.displayName || 'Pengguna Telegram',
-    }));
-    setAuthTab('target');
-    addLog('OK', 'TDLib 2FA password verified.');
-    showToast('Verifikasi 2FA berhasil.');
+    setBusyAuth(true);
+    try {
+      await submitTdPassword(passwordInput);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Verifikasi 2FA gagal.');
+    } finally {
+      setBusyAuth(false);
+    }
   };
 
-  const handleRegister = (e: React.FormEvent) => {
+  const handleRequestQr = async () => {
+    setBusyAuth(true);
+    try {
+      await requestTdQr();
+      setAuthTab('qr');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal meminta QR Code TDLib.');
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!firstName.trim()) {
       showToast('Nama depan wajib diisi.');
       return;
     }
-    setTdAuth((prev) => ({
-      ...prev,
-      step: 'Ready',
-      displayName: `${firstName.trim()} ${lastName.trim()}`.trim(),
-    }));
-    setAuthTab('target');
-    showToast('Akun Telegram terdaftar ke sesi.');
+    setBusyAuth(true);
+    try {
+      await registerTdUser(firstName.trim(), lastName.trim());
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mendaftarkan pengguna Telegram.');
+    } finally {
+      setBusyAuth(false);
+    }
   };
 
   return (
     <div className="max-w-3xl space-y-5 pb-12">
       <section className="p-4 rounded-xl border border-[var(--nx-border)] bg-[var(--nx-surface)] flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="text-xs font-bold text-[var(--nx-text)]">
-            Status TDLib: {tdAuth.step === 'Ready' ? 'Terhubung' : tdAuth.step}
+          <div className="text-xs font-bold text-[var(--nx-text)] flex flex-wrap items-center gap-2">
+            <span>Status TDLib: {tdAuth.step === 'Ready' ? 'Terhubung' : tdAuth.step}</span>
+            {nativeAndroid && (
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                  tdAuth.nativeLinked
+                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                }`}
+              >
+                {tdAuth.nativeLinked ? 'Native libtdjni Aktif' : 'Menunggu TDLib Native'}
+              </span>
+            )}
           </div>
-          <div className="text-[11px] text-[var(--nx-muted)] tabular-nums">
-            App API ID: {tgConfig.apiId || '—'} · Target: {tdAuth.activeChatTitle}
+          <div className="text-[11px] text-[var(--nx-muted)] tabular-nums mt-0.5">
+            App API ID: {tgConfig.apiId || '—'} · Akun: {tdAuth.displayName || tdAuth.phone || '—'} ·
+            Target: {tdAuth.activeChatTitle}
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
+          {nativeAndroid && (
+            <button
+              type="button"
+              disabled={busyAuth}
+              onClick={() => void startNativeTdlib()}
+              className="px-3 py-1.5 rounded-lg bg-[var(--nx-primary)] text-white text-xs font-semibold disabled:opacity-50"
+            >
+              Inisialisasi TDLib
+            </button>
+          )}
           <button
             type="button"
             onClick={() => openPage('tgconfig')}
             className="px-3 py-1.5 rounded-lg border border-[var(--nx-border)] text-xs font-medium hover:bg-[var(--nx-surface-variant)]"
           >
-            TelegramAppConfiguration
+            Konfigurasi API ID
           </button>
           <button
             type="button"
@@ -177,7 +237,28 @@ export const LoginPage: React.FC = () => {
           >
             Cek Status Backend
           </button>
+          <button
+            type="button"
+            disabled={busyAuth}
+            onClick={() => void logoutTdlib()}
+            className="px-3 py-1.5 rounded-lg border border-[var(--nx-danger)]/40 text-[var(--nx-danger)] text-xs font-semibold hover:bg-[var(--nx-danger-bg)] disabled:opacity-50"
+          >
+            Logout Telegram
+          </button>
+          <button
+            type="button"
+            disabled={busyAuth}
+            onClick={() => void resetTdlibSession()}
+            className="px-3 py-1.5 rounded-lg border border-[var(--nx-border)] text-xs font-medium hover:bg-[var(--nx-surface-variant)] disabled:opacity-50"
+          >
+            Reset Sesi Lokal
+          </button>
         </div>
+        {tdAuth.error && (
+          <div className="w-full p-2.5 rounded-lg bg-[var(--nx-danger-bg)] text-[var(--nx-danger)] text-[11px] font-medium">
+            {tdAuth.error}
+          </div>
+        )}
         {backendStatusText && (
           <div className="w-full text-[11px] text-[var(--nx-primary)]">{backendStatusText}</div>
         )}
@@ -212,7 +293,7 @@ export const LoginPage: React.FC = () => {
 
       {authTab === 'phone' && (
         <form
-          onSubmit={handleSendPhone}
+          onSubmit={(e) => void handleSendPhone(e)}
           className="p-4 rounded-xl border border-[var(--nx-border)] bg-[var(--nx-surface)] space-y-3 text-xs"
         >
           <div className="font-bold text-[var(--nx-text)]">Masuk dengan Nomor Telepon Telegram</div>
@@ -232,18 +313,29 @@ export const LoginPage: React.FC = () => {
               className="flex-1 px-3 py-2 rounded-lg border border-[var(--nx-border)] bg-[var(--nx-surface)] tabular-nums"
             />
           </div>
-          <button
-            type="submit"
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--nx-primary)] text-white font-semibold"
-          >
-            <Send className="w-3.5 h-3.5" /> Kirim Kode OTP
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="submit"
+              disabled={busyAuth}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--nx-primary)] text-white font-semibold disabled:opacity-50"
+            >
+              <Send className="w-3.5 h-3.5" /> {busyAuth ? 'Mengirim...' : 'Kirim Kode OTP'}
+            </button>
+            <button
+              type="button"
+              disabled={busyAuth}
+              onClick={() => void handleRequestQr()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--nx-border)] font-semibold hover:bg-[var(--nx-surface-variant)] disabled:opacity-50"
+            >
+              <QrCode className="w-3.5 h-3.5" /> Login via QR Code
+            </button>
+          </div>
         </form>
       )}
 
       {authTab === 'otp' && (
         <form
-          onSubmit={handleSubmitOtp}
+          onSubmit={(e) => void handleSubmitOtp(e)}
           className="p-4 rounded-xl border border-[var(--nx-border)] bg-[var(--nx-surface)] space-y-3 text-xs"
         >
           <div className="font-bold text-[var(--nx-text)]">
@@ -258,19 +350,25 @@ export const LoginPage: React.FC = () => {
           />
           <button
             type="submit"
-            className="px-4 py-2 rounded-lg bg-[var(--nx-primary)] text-white font-semibold"
+            disabled={busyAuth}
+            className="px-4 py-2 rounded-lg bg-[var(--nx-primary)] text-white font-semibold disabled:opacity-50"
           >
-            Verifikasi Kode
+            {busyAuth ? 'Memverifikasi...' : 'Verifikasi Kode'}
           </button>
         </form>
       )}
 
       {authTab === '2fa' && (
         <form
-          onSubmit={handleSubmit2Fa}
+          onSubmit={(e) => void handleSubmit2Fa(e)}
           className="p-4 rounded-xl border border-[var(--nx-border)] bg-[var(--nx-surface)] space-y-3 text-xs"
         >
           <div className="font-bold text-[var(--nx-text)]">Verifikasi Dua Langkah (2FA)</div>
+          {tdAuth.passwordHint && (
+            <div className="text-[11px] text-[var(--nx-muted)]">
+              Petunjuk Kata Sandi: <span className="font-semibold">{tdAuth.passwordHint}</span>
+            </div>
+          )}
           <input
             type="password"
             value={passwordInput}
@@ -280,9 +378,10 @@ export const LoginPage: React.FC = () => {
           />
           <button
             type="submit"
-            className="px-4 py-2 rounded-lg bg-[var(--nx-primary)] text-white font-semibold"
+            disabled={busyAuth}
+            className="px-4 py-2 rounded-lg bg-[var(--nx-primary)] text-white font-semibold disabled:opacity-50"
           >
-            Konfirmasi Kata Sandi
+            {busyAuth ? 'Memeriksa...' : 'Konfirmasi Kata Sandi'}
           </button>
         </form>
       )}
@@ -298,25 +397,18 @@ export const LoginPage: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={() => {
-              setTdAuth((prev) => ({
-                ...prev,
-                step: 'Ready',
-                displayName: prev.displayName || 'Akun Telegram (QR)',
-              }));
-              setAuthTab('target');
-              showToast('Tautan QR disetujui.');
-            }}
-            className="px-4 py-2 rounded-lg bg-[var(--nx-primary)] text-white text-xs font-semibold"
+            disabled={busyAuth}
+            onClick={() => void handleRequestQr()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--nx-primary)] text-white text-xs font-semibold disabled:opacity-50"
           >
-            Tandai QR Terpindai & Lanjut
+            <RefreshCw className="w-3.5 h-3.5" /> {busyAuth ? 'Membuat QR...' : 'Muat / Perbarui QR TDLib'}
           </button>
         </div>
       )}
 
       {authTab === 'register' && (
         <form
-          onSubmit={handleRegister}
+          onSubmit={(e) => void handleRegister(e)}
           className="p-4 rounded-xl border border-[var(--nx-border)] bg-[var(--nx-surface)] space-y-3 text-xs"
         >
           <div className="font-bold text-[var(--nx-text)]">Pendaftaran Pengguna Baru Telegram</div>
@@ -338,16 +430,26 @@ export const LoginPage: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="px-4 py-2 rounded-lg bg-[var(--nx-primary)] text-white font-semibold"
+            disabled={busyAuth}
+            className="px-4 py-2 rounded-lg bg-[var(--nx-primary)] text-white font-semibold disabled:opacity-50"
           >
-            Selesaikan Pendaftaran
+            {busyAuth ? 'Mendaftarkan...' : 'Selesaikan Pendaftaran'}
           </button>
         </form>
       )}
 
       {authTab === 'target' && (
         <div className="p-4 rounded-xl border border-[var(--nx-border)] bg-[var(--nx-surface)] space-y-3 text-xs">
-          <div className="font-bold text-[var(--nx-text)]">Pilih Target Chat Penyimpanan Cloud</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold text-[var(--nx-text)]">Pilih Target Chat Penyimpanan Cloud</div>
+            <button
+              type="button"
+              onClick={() => void syncTdChats()}
+              className="inline-flex items-center gap-1 px-3 py-1 rounded-lg border border-[var(--nx-border)] font-medium hover:bg-[var(--nx-surface-variant)]"
+            >
+              <RefreshCw className="w-3 h-3" /> Muat Daftar Chat
+            </button>
+          </div>
           <div className="flex flex-wrap gap-2">
             <button
               type="button"

@@ -17,6 +17,7 @@ import {
   ChannelIndexRecord,
   CloudProviderId,
   CustomAlbum,
+  DeviceStorageStats,
   GalleryScope,
   LocalShareLink,
   MainTab,
@@ -37,10 +38,17 @@ import {
 } from '../types/nexora';
 import {
   callTelegramBotDirect,
+  downloadGitHubRawFile,
+  downloadGoogleDriveFile,
   fetchBackendFiles,
+  fetchGitHubTree,
   listGoogleDriveFiles,
   putGitHubFile,
+  testGoogleDriveToken,
+  uploadGoogleDriveFile,
+  uploadGooglePhotosFile,
   verifyGitHubRepo,
+  verifyGitHubUser,
 } from '../utils/cloudApis';
 import {
   applyNexoraTheme,
@@ -69,6 +77,37 @@ import {
   triggerBrowserDownload,
 } from '../utils/nexoraStorage';
 import { runSha256OffThread, validateAndCacheMedia } from '../utils/mediaValidator';
+import {
+  base64ToBlob,
+  blobToBase64,
+  deviceAuthenticateBiometric,
+  deviceCheckPerms,
+  deviceGetStorageStats,
+  deviceReadBytes,
+  deviceRequestPerms,
+  deviceSaveToDownloads,
+  deviceScanMedia,
+  isNativeAndroid,
+  onTdAuthUpdate,
+  onTdTransferProgress,
+  tdCreatePrivateChannel,
+  tdDeleteMessages,
+  tdDownloadFile,
+  tdGetChatHistory,
+  tdGetChats,
+  tdGetStatus,
+  tdLogout,
+  tdRegisterUser,
+  tdRequestQr,
+  tdResetSession,
+  tdSearchChat,
+  tdStart,
+  tdSubmitCode,
+  tdSubmitPassword,
+  tdSubmitPhone,
+  tdTestConnection,
+  tdUploadFile,
+} from '../utils/nativeBridge';
 
 const STORAGE_KEY = 'nexora_cloud_state_v2';
 const VAULT_KEY = 'nexora_credentials_vault_v2';
@@ -588,6 +627,23 @@ interface NexoraContextValue {
   logs: AppLogEntry[];
   addLog: (level: AppLogEntry['level'], message: string) => void;
   clearLogs: () => void;
+
+  // Real Android Native Capabilities (TDLib + MediaStore + Storage + Biometric)
+  nativeAndroid: boolean;
+  deviceStorageStats: DeviceStorageStats | null;
+  scanDeviceMediaNow: (requestPermission?: boolean) => Promise<number>;
+  refreshDeviceStorageStats: () => Promise<void>;
+  startNativeTdlib: () => Promise<void>;
+  submitTdPhone: (phone: string) => Promise<void>;
+  submitTdCode: (code: string) => Promise<void>;
+  submitTdPassword: (password: string) => Promise<void>;
+  requestTdQr: () => Promise<void>;
+  registerTdUser: (firstName: string, lastName?: string) => Promise<void>;
+  syncTdChats: () => Promise<void>;
+  syncTdChannelHistory: (chatId: number, signal?: AbortSignal) => Promise<void>;
+  logoutTdlib: () => Promise<void>;
+  resetTdlibSession: () => Promise<void>;
+  unlockSafeWithBiometric: () => Promise<boolean>;
 }
 
 const NexoraContext = createContext<NexoraContextValue | null>(null);
@@ -771,6 +827,9 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [pageStack, setPageStack] = useState<SubPageId[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const nativeAndroid = useMemo(() => isNativeAndroid(), []);
+  const [deviceStorageStats, setDeviceStorageStats] = useState<DeviceStorageStats | null>(null);
+  const nativeBootstrappedRef = useRef(false);
 
   const setTab = useCallback((nextTab: MainTab) => {
     setTabState(nextTab);
@@ -1712,29 +1771,21 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const syncGitHubRepo = useCallback(
     async (signal?: AbortSignal) => {
       const repo = linkConfig.githubRepo.trim();
+      const branch = linkConfig.githubBranch.trim() || 'main';
       if (!repo || !repo.includes('/')) {
         showToast('Masukkan repository GitHub dengan format owner/repo di Pengaturan.');
         return;
       }
       setLoading(true);
       try {
-        const apiBase = (linkConfig.githubApiBase || 'https://api.github.com').replace(/\/+$/, '');
-        const branch = linkConfig.githubBranch.trim() || 'main';
-        const headers: Record<string, string> = {
-          Accept: 'application/vnd.github+json',
-        };
-        if (linkConfig.githubToken.trim()) {
-          headers.Authorization = `Bearer ${linkConfig.githubToken.trim()}`;
-        }
-        const res = await fetch(
-          `${apiBase}/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
-          { headers, signal }
-        );
-        if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
+        const data = await fetchGitHubTree({
+          repo,
+          branch,
+          token: linkConfig.githubToken,
+          apiBase: linkConfig.githubApiBase,
+          signal,
+        });
         if (signal?.aborted) return;
-        const data = (await res.json()) as {
-          tree?: Array<{ path: string; type: string; size?: number; sha: string }>;
-        };
         const tree = data.tree ?? [];
         const now = Date.now();
         const channelKey = `github:${repo}`;
@@ -1767,6 +1818,9 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               remoteSha: e.sha,
               remoteExtra: `https://raw.githubusercontent.com/${repo}/${branch}/${e.path}`,
               channelKey,
+              syncStatus: 'uploaded',
+              uploadedTargets: ['github'],
+              presenceState: 'cloud_only',
             };
           });
 
@@ -1835,15 +1889,16 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     let synced = 0;
     try {
       for (const item of localItems.slice(0, 20)) {
-        const blob = await getBlob(item.id);
-        if (!blob) continue;
-        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const blob = await getBlob(item.id).catch(() => null);
+        if (!blob && !item.contentUri) continue;
+        const bytes = blob ? new Uint8Array(await blob.arrayBuffer()) : undefined;
         await putGitHubFile({
           repo,
           branch,
           token,
           path: `Nexora/${item.name}`,
           bytes,
+          contentUri: item.contentUri,
           message: `Nexora Cloud: sinkron ${item.name}`,
           apiBase: linkConfig.githubApiBase,
         });
@@ -1975,9 +2030,56 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             await syncGitHubRepo(ac.signal);
           } else if (channelKey === 'gdrive:default' && linkConfig.googleAccessToken) {
             await syncGoogleDrive(ac.signal);
+          } else if (channelKey.startsWith('tdlib:') && isNativeAndroid() && tdAuth.step === 'Ready') {
+            const cid = Number(channelKey.replace('tdlib:', '')) || 0;
+            const hist = await tdGetChatHistory(cid, 250);
+            if (!ac.signal.aborted) {
+              const mapped: NxItem[] = hist.items.map((h) => ({
+                id: `tdlib:${cid}:${h.messageId}`,
+                isFolder: false,
+                source: 'tdlib',
+                name: h.name,
+                folder: h.folder || '',
+                sizeBytes: h.sizeBytes,
+                mime: h.mime || inferMimeFromName(h.name),
+                dateText: formatDateTime(h.dateMs || Date.now()),
+                createdAtMs: h.dateMs || Date.now(),
+                takenAtMs: h.dateMs || Date.now(),
+                modifiedAtMs: h.dateMs || Date.now(),
+                backedUpAtMs: h.dateMs || Date.now(),
+                sha256: h.sha256 || '',
+                cloudId: h.messageId,
+                localPath: h.localPath || null,
+                fileCount: 0,
+                remoteId: String(h.messageId),
+                remoteSha: (h.sha256 || '').slice(0, 16),
+                remoteExtra: '',
+                channelId: cid,
+                channelKey: `tdlib:${cid}`,
+                tdFileId: h.fileId,
+                tdMessageId: h.messageId,
+                width: h.width || undefined,
+                height: h.height || undefined,
+                durationSec: h.durationSec || undefined,
+                syncStatus: 'uploaded',
+                uploadedTargets: ['tdlib'],
+                presenceState: h.localPath ? 'both' : 'cloud_only',
+              }));
+              setItems((prev) => {
+                const existing = new Map(prev.map((p) => [p.id, p]));
+                const merged = mapped.map((m) => {
+                  const old = existing.get(m.id);
+                  return old ? { ...m, mediaStatus: old.mediaStatus, detectedMime: old.detectedMime, detectedSignature: old.detectedSignature } : m;
+                });
+                const keepOther = prev.filter(
+                  (p) => !(p.source === 'tdlib' && (p.channelId ?? 0) === cid && p.tdMessageId)
+                );
+                return [...merged, ...keepOther];
+              });
+              addLog('OK', `TDLib history synced ${mapped.length} item(s) for chat ${cid}`);
+            }
           } else {
-            // Brief non-blocking yield for local delta check
-            await new Promise((r) => setTimeout(r, 180));
+            await new Promise((r) => setTimeout(r, 120));
           }
           if (!ac.signal.aborted) {
             setChannelIndexes((prev) => {
@@ -1987,6 +2089,10 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               void saveChannelIndex(updated).catch(() => undefined);
               return { ...prev, [channelKey]: updated };
             });
+          }
+        } catch (err) {
+          if (!ac.signal.aborted) {
+            addLog('WARN', `Delta sync (${channelKey}): ${err instanceof Error ? err.message : String(err)}`);
           }
         } finally {
           if (!ac.signal.aborted) {
@@ -2002,6 +2108,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       channelIndexes,
       linkConfig.githubRepo,
       linkConfig.googleAccessToken,
+      tdAuth.step,
       syncGitHubRepo,
       syncGoogleDrive,
       addLog,
@@ -2086,6 +2193,193 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     showToast,
   ]);
 
+  const performRealCloudUpload = useCallback(
+    async (params: {
+      targetSrc: NxSource;
+      fileName: string;
+      mime: string;
+      folder: string;
+      blob?: Blob | null;
+      contentUri?: string;
+      sha256?: string;
+      sizeBytes: number;
+      chatId?: number;
+      transferId: string;
+    }): Promise<{
+      cloudId: number;
+      remoteId: string;
+      remoteSha: string;
+      remoteExtra: string;
+      sha256: string;
+      locationName: string;
+      tdFileId?: number;
+      tdMessageId?: number;
+    }> => {
+      const {
+        targetSrc,
+        fileName,
+        mime,
+        folder,
+        blob,
+        contentUri,
+        sha256 = '',
+        sizeBytes,
+        chatId,
+        transferId,
+      } = params;
+
+      if (targetSrc === 'tdlib') {
+        const targetChatId = chatId ?? tdAuth.activeChatId;
+        const locName =
+          channels.find((c) => c.chatId === targetChatId)?.title ?? tdAuth.activeChatTitle;
+
+        if (isNativeAndroid()) {
+          if (tdAuth.step !== 'Ready') {
+            throw new Error(
+              'Akun Telegram TDLib belum login. Buka Pengaturan -> Login Telegram terlebih dahulu.'
+            );
+          }
+          let base64Data: string | undefined;
+          if (!contentUri) {
+            if (!blob) throw new Error('Berkas tidak ditemukan di perangkat.');
+            base64Data = await blobToBase64(blob);
+          }
+          const res = await tdUploadFile({
+            chatId: targetChatId,
+            contentUri,
+            base64Data,
+            fileName,
+            folder,
+            sha256,
+            transferId,
+          });
+          return {
+            cloudId: res.messageId,
+            remoteId: String(res.messageId),
+            remoteSha: (res.sha256 || sha256).slice(0, 16),
+            remoteExtra: '',
+            sha256: res.sha256 || sha256,
+            locationName: locName,
+            tdFileId: res.fileId,
+            tdMessageId: res.messageId,
+          };
+        }
+
+        // Browser fallback: real Telegram Bot API sendDocument when botToken & channel ID configured
+        if (tgConfig.botToken.trim() && targetChatId !== 0 && blob) {
+          const fd = new FormData();
+          fd.append('chat_id', String(targetChatId));
+          fd.append('document', blob, fileName);
+          fd.append('caption', `NEXORA CLOUD\nFolder: ${folder || '/'}\nFile: ${fileName}`);
+          const resp = await fetch(
+            `https://api.telegram.org/bot${tgConfig.botToken.trim()}/sendDocument`,
+            { method: 'POST', body: fd }
+          );
+          const txt = await resp.text();
+          if (!resp.ok) {
+            throw new Error(`Telegram Bot upload gagal (HTTP ${resp.status}): ${txt.slice(0, 120)}`);
+          }
+          const parsed = JSON.parse(txt) as { result?: { message_id?: number; document?: { file_id?: string } } };
+          const msgId = parsed.result?.message_id ?? Math.floor(Date.now() % 100000000);
+          return {
+            cloudId: msgId,
+            remoteId: parsed.result?.document?.file_id ?? String(msgId),
+            remoteSha: sha256.slice(0, 16),
+            remoteExtra: '',
+            sha256,
+            locationName: locName,
+            tdMessageId: msgId,
+          };
+        }
+
+        throw new Error(
+          'TDLib MTProto berjalan native di APK Android, atau isi Bot Token + Channel Chat ID (-100...) untuk unggahan web.'
+        );
+      }
+
+      if (targetSrc === 'gdrive') {
+        const token = linkConfig.googleAccessToken.trim();
+        if (!token) {
+          throw new Error('Google Access Token belum diisi di Pengaturan -> Google Drive.');
+        }
+        const bytes = !contentUri && blob ? new Uint8Array(await blob.arrayBuffer()) : undefined;
+        const uploaded = await uploadGoogleDriveFile({
+          accessToken: token,
+          fileName,
+          mime,
+          folder,
+          bytes,
+          contentUri,
+          sizeBytes,
+        });
+        return {
+          cloudId: 0,
+          remoteId: uploaded.id,
+          remoteSha: sha256.slice(0, 16),
+          remoteExtra: '',
+          sha256,
+          locationName: 'Google Drive',
+        };
+      }
+
+      if (targetSrc === 'gphotos') {
+        const token = linkConfig.googleAccessToken.trim();
+        if (!token) {
+          throw new Error('Google Access Token belum diisi di Pengaturan -> Google Photos.');
+        }
+        const bytes = !contentUri && blob ? new Uint8Array(await blob.arrayBuffer()) : undefined;
+        const uploaded = await uploadGooglePhotosFile({
+          accessToken: token,
+          fileName,
+          mime,
+          bytes,
+          contentUri,
+        });
+        return {
+          cloudId: 0,
+          remoteId: uploaded.id,
+          remoteSha: sha256.slice(0, 16),
+          remoteExtra: uploaded.baseUrl,
+          sha256,
+          locationName: 'Google Photos',
+        };
+      }
+
+      if (targetSrc === 'github') {
+        const repo = linkConfig.githubRepo.trim();
+        const token = linkConfig.githubToken.trim();
+        const branch = linkConfig.githubBranch.trim() || 'main';
+        if (!repo.includes('/') || !token) {
+          throw new Error('Repository GitHub (owner/repo) dan Token PAT wajib diisi di Pengaturan.');
+        }
+        const cleanFolder = folder.replace(/^\/+|\/+$/g, '');
+        const repoPath = `${cleanFolder || 'Nexora'}/${fileName}`;
+        const bytes = !contentUri && blob ? new Uint8Array(await blob.arrayBuffer()) : undefined;
+        const uploaded = await putGitHubFile({
+          repo,
+          branch,
+          token,
+          path: repoPath,
+          bytes,
+          contentUri,
+          message: `Nexora Cloud: upload ${fileName}`,
+          apiBase: linkConfig.githubApiBase,
+        });
+        return {
+          cloudId: 0,
+          remoteId: repoPath,
+          remoteSha: uploaded.sha,
+          remoteExtra: `https://raw.githubusercontent.com/${repo}/${branch}/${repoPath}`,
+          sha256,
+          locationName: repo,
+        };
+      }
+
+      throw new Error(`Destinasi ${sourceLabel(targetSrc)} belum mendukung unggahan langsung.`);
+    },
+    [tdAuth, channels, tgConfig.botToken, linkConfig]
+  );
+
   const uploadFiles = useCallback(
     async (
       files: File[],
@@ -2095,6 +2389,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     ) => {
       if (!files.length) return;
       const maxBytes = settings.maxUploadMb * 1024 * 1024;
+      let okCount = 0;
       for (const file of files) {
         if (file.size > maxBytes) {
           showToast(`${file.name} melebihi batas unggah ${settings.maxUploadMb} MB.`);
@@ -2123,54 +2418,95 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
         setTransfers((prev) => [newTx, ...prev]);
 
+        const sha256 = await runSha256OffThread(file);
+        const itemId = `${source}:${generateId('f')}`;
+        await putBlob(itemId, file);
+
+        const mime = file.type || inferMimeFromName(file.name);
+        const chId = source === 'tdlib' ? tdAuth.activeChatId : undefined;
+        const channelKey = deriveChannelKey({ source, channelId: chId });
+        const isCloud = source !== 'lokal';
+
+        const draftItem: NxItem = {
+          id: itemId,
+          isFolder: false,
+          source,
+          name: file.name,
+          folder: source === 'lokal' ? '' : resolvedFolder,
+          sizeBytes: file.size,
+          mime,
+          dateText: formatDateTime(takenAtMs),
+          createdAtMs: now,
+          takenAtMs,
+          modifiedAtMs: file.lastModified || now,
+          backedUpAtMs: null,
+          sha256,
+          cloudId: 0,
+          localPath: `berkas/${file.name}`,
+          fileCount: 0,
+          remoteId: '',
+          remoteSha: sha256.slice(0, 16),
+          remoteExtra: '',
+          channelId: chId,
+          channelKey,
+          mediaStatus: 'pending',
+          syncStatus: isCloud ? 'uploading' : 'idle',
+          uploadProgress: isCloud ? 12 : undefined,
+          activeUploadTarget: isCloud ? sourceLabel(source) : undefined,
+          presenceState: 'local_only',
+        };
+
+        const meta = await validateAndCacheMedia(draftItem, file);
+        const baseItem: NxItem = {
+          ...draftItem,
+          mediaStatus: meta.mediaStatus,
+          detectedMime: meta.detectedMime,
+          detectedSignature: meta.detectedSignature,
+          durationSec: meta.durationSec,
+          width: meta.width,
+          height: meta.height,
+        };
+
+        setItems((prev) => [baseItem, ...prev]);
+        setCachedList((prev) => [...prev, itemId]);
+
         try {
-          const sha256 = await runSha256OffThread(file);
-          const itemId = `${source}:${generateId('f')}`;
-          await putBlob(itemId, file);
+          if (isCloud) {
+            const remote = await performRealCloudUpload({
+              targetSrc: source,
+              fileName: file.name,
+              mime,
+              folder: resolvedFolder,
+              blob: file,
+              sha256,
+              sizeBytes: file.size,
+              chatId: chId,
+              transferId,
+            });
+            setItems((prev) =>
+              prev.map((x) =>
+                x.id === itemId
+                  ? {
+                      ...x,
+                      cloudId: remote.cloudId,
+                      remoteId: remote.remoteId,
+                      remoteSha: remote.remoteSha,
+                      remoteExtra: remote.remoteExtra,
+                      tdFileId: remote.tdFileId,
+                      tdMessageId: remote.tdMessageId,
+                      backedUpAtMs: Date.now(),
+                      syncStatus: 'uploaded',
+                      uploadProgress: 100,
+                      activeUploadTarget: undefined,
+                      uploadedTargets: [source],
+                      uploadedLocations: [remote.locationName],
+                      presenceState: 'both',
+                    }
+                  : x
+              )
+            );
+          }
 
-          const mime = file.type || inferMimeFromName(file.name);
-          const chId = source === 'tdlib' ? tdAuth.activeChatId : undefined;
-          const channelKey = deriveChannelKey({ source, channelId: chId });
-
-          const draftItem: NxItem = {
-            id: itemId,
-            isFolder: false,
-            source,
-            name: file.name,
-            folder: source === 'lokal' ? '' : resolvedFolder,
-            sizeBytes: file.size,
-            mime,
-            dateText: formatDateTime(takenAtMs),
-            createdAtMs: now,
-            takenAtMs,
-            modifiedAtMs: file.lastModified || now,
-            backedUpAtMs: source === 'lokal' ? null : now,
-            sha256,
-            cloudId: source === 'tdlib' ? Math.floor(now % 100000000) : 0,
-            localPath: source === 'lokal' ? `berkas/${file.name}` : null,
-            fileCount: 0,
-            remoteId: itemId,
-            remoteSha: sha256.slice(0, 16),
-            remoteExtra: '',
-            channelId: chId,
-            channelKey,
-            mediaStatus: 'pending',
-          };
-
-          // Validate magic bytes + extract cached thumbnail asynchronously without blocking UI
-          const meta = await validateAndCacheMedia(draftItem, file);
-          const finalItem: NxItem = {
-            ...draftItem,
-            mediaStatus: meta.mediaStatus,
-            detectedMime: meta.detectedMime,
-            detectedSignature: meta.detectedSignature,
-            durationSec: meta.durationSec,
-            width: meta.width,
-            height: meta.height,
-          };
-
-          setItems((prev) => [finalItem, ...prev]);
-          setCachedList((prev) => [...prev, itemId]);
           setTransfers((prev) =>
             prev.map((t) =>
               t.id === transferId
@@ -2185,28 +2521,44 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             )
           );
           recordActivity('upload', file.name, source, file.size, resolvedFolder);
-          addLog(
-            'OK',
-            `Uploaded ${file.name} (${meta.mediaStatus}: ${meta.detectedSignature})`
-          );
+          addLog('OK', `Uploaded ${file.name} -> ${sourceLabel(source)} (${meta.mediaStatus})`);
+          okCount++;
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Upload gagal';
+          setItems((prev) =>
+            prev.map((x) =>
+              x.id === itemId
+                ? {
+                    ...x,
+                    syncStatus: 'failed',
+                    uploadProgress: undefined,
+                    activeUploadTarget: undefined,
+                    failedTarget: source,
+                    failedReason: msg,
+                  }
+                : x
+            )
+          );
           setTransfers((prev) =>
             prev.map((t) =>
               t.id === transferId
-                ? { ...t, status: 'Gagal', error: msg, updatedAt: Date.now() }
+                ? { ...t, status: 'Gagal', error: msg, updatedAt: Date.now(), itemId }
                 : t
             )
           );
           addLog('ERR', `Upload failed for ${file.name}: ${msg}`);
+          showToast(msg);
         }
       }
-      showToast(`${files.length} berkas berhasil diunggah & divalidasi.`);
+      if (okCount > 0) {
+        showToast(`${okCount} berkas berhasil diunggah.`);
+      }
     },
     [
       settings.maxUploadMb,
       settings.archivePattern,
       tdAuth.activeChatId,
+      performRealCloudUpload,
       recordActivity,
       addLog,
       showToast,
@@ -2374,6 +2726,18 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     async (targets: NxItem[]) => {
       const files = expandFolderItems(targets);
       const idsToPurge = new Set(files.map((f) => f.id));
+      if (isNativeAndroid() && tdAuth.step === 'Ready') {
+        const byChat = new Map<number, number[]>();
+        for (const f of files) {
+          if (f.source === 'tdlib' && f.tdMessageId) {
+            const cid = f.channelId ?? 0;
+            byChat.set(cid, [...(byChat.get(cid) ?? []), f.tdMessageId]);
+          }
+        }
+        for (const [cid, msgIds] of byChat.entries()) {
+          await tdDeleteMessages(cid, msgIds).catch(() => undefined);
+        }
+      }
       for (const f of files) {
         await deleteBlob(f.id).catch(() => undefined);
       }
@@ -2386,7 +2750,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       addLog('WARN', `Permanently purged ${files.length} item(s).`);
       showToast(`${files.length} item dihapus permanen.`);
     },
-    [expandFolderItems, setBatchMode, viewerItem, addLog, showToast]
+    [expandFolderItems, tdAuth.step, setBatchMode, viewerItem, addLog, showToast]
   );
 
   const restoreTrashItem = useCallback(
@@ -2507,16 +2871,16 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       const targetSrc = dest.source === 'lokal' ? 'tdlib' : dest.source;
       const targetLabel = sourceLabel(targetSrc);
+      const chId = targetSrc === 'tdlib' ? (dest.chatId ?? tdAuth.activeChatId) : undefined;
       const ids = new Set(files.map((f) => f.id));
 
-      // Immediately show animated progress pill on every targeted card
       setItems((prev) =>
         prev.map((i) =>
           ids.has(i.id)
             ? {
                 ...i,
                 syncStatus: 'uploading',
-                uploadProgress: 38,
+                uploadProgress: 8,
                 activeUploadTarget: targetLabel,
                 failedTarget: undefined,
                 failedReason: undefined,
@@ -2525,75 +2889,140 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         )
       );
 
-      await new Promise((r) => setTimeout(r, 260));
-      setItems((prev) =>
-        prev.map((i) =>
-          ids.has(i.id) ? { ...i, uploadProgress: 84 } : i
-        )
-      );
-      await new Promise((r) => setTimeout(r, 220));
-
-      const now = Date.now();
-      const chId = targetSrc === 'tdlib' ? (dest.chatId ?? tdAuth.activeChatId) : undefined;
-      const locName =
-        targetSrc === 'tdlib'
-          ? channels.find((c) => c.chatId === chId)?.title ?? tdAuth.activeChatTitle
-          : targetLabel;
-
-      setItems((prev) =>
-        prev.map((i) => {
-          if (!ids.has(i.id)) return i;
-          const prevTargets = deriveUploadedTargets(i);
-          const nextTargets = Array.from(new Set([...prevTargets, targetSrc]));
-          const prevLocs = i.uploadedLocations ?? [];
-          const nextLocs = Array.from(new Set([...prevLocs, locName]));
-          const hasLocal = Boolean(i.localPath) || i.source === 'lokal';
-          return {
-            ...i,
-            backedUpAtMs: now,
-            syncStatus: 'uploaded',
-            uploadProgress: 100,
-            activeUploadTarget: undefined,
-            failedTarget: undefined,
-            failedReason: undefined,
-            uploadedTargets: nextTargets,
-            uploadedLocations: nextLocs,
-            presenceState: hasLocal ? 'both' : 'cloud_only',
-            channelId: chId ?? i.channelId,
-          };
-        })
-      );
-
-      setViewerItem((prev) => {
-        if (!prev || !ids.has(prev.id)) return prev;
-        const nextTargets = Array.from(new Set([...deriveUploadedTargets(prev), targetSrc]));
-        const hasLocal = Boolean(prev.localPath) || prev.source === 'lokal';
-        return {
-          ...prev,
-          backedUpAtMs: now,
-          syncStatus: 'uploaded',
-          uploadProgress: 100,
-          uploadedTargets: nextTargets,
-          presenceState: hasLocal ? 'both' : 'cloud_only',
-        };
-      });
-
       if (dest.setFolderAutoBackup && files[0]?.localFolder) {
         setFolderAutoBackupTarget(files[0].localFolder, targetSrc, chId);
       }
 
-      for (const f of files) {
-        recordActivity('backup', f.name, targetSrc, f.sizeBytes, dest.folder || locName);
+      let successCount = 0;
+      let lastErr = '';
+
+      for (const item of files) {
+        const txId = generateId('bkp');
+        const now = Date.now();
+        setTransfers((prev) => [
+          {
+            id: txId,
+            direction: 'upload',
+            fileName: item.name,
+            source: targetSrc,
+            target: targetLabel,
+            sizeBytes: item.sizeBytes,
+            transferredBytes: 0,
+            status: 'Berjalan',
+            createdAt: now,
+            updatedAt: now,
+            itemId: item.id,
+          },
+          ...prev,
+        ]);
+
+        try {
+          const blob = await getBlob(item.id).catch(() => null);
+          if (!blob && !item.contentUri) {
+            throw new Error('Berkas sumber tidak tersedia di perangkat.');
+          }
+          const remote = await performRealCloudUpload({
+            targetSrc,
+            fileName: item.name,
+            mime: item.mime || inferMimeFromName(item.name),
+            folder: dest.folder || item.localFolder || item.folder || '',
+            blob,
+            contentUri: item.contentUri,
+            sha256: item.sha256,
+            sizeBytes: item.sizeBytes,
+            chatId: chId,
+            transferId: txId,
+          });
+
+          const doneAt = Date.now();
+          const hasLocal = Boolean(item.localPath || item.contentUri) || item.source === 'lokal';
+          setItems((prev) =>
+            prev.map((i) => {
+              if (i.id !== item.id) return i;
+              const nextTargets = Array.from(new Set([...deriveUploadedTargets(i), targetSrc]));
+              const nextLocs = Array.from(new Set([...(i.uploadedLocations ?? []), remote.locationName]));
+              return {
+                ...i,
+                backedUpAtMs: doneAt,
+                syncStatus: 'uploaded',
+                uploadProgress: 100,
+                activeUploadTarget: undefined,
+                failedTarget: undefined,
+                failedReason: undefined,
+                uploadedTargets: nextTargets,
+                uploadedLocations: nextLocs,
+                presenceState: hasLocal ? 'both' : 'cloud_only',
+                channelId: chId ?? i.channelId,
+                cloudId: remote.cloudId || i.cloudId,
+                remoteId: remote.remoteId || i.remoteId,
+                remoteSha: remote.remoteSha || i.remoteSha,
+                remoteExtra: remote.remoteExtra || i.remoteExtra,
+                tdFileId: remote.tdFileId ?? i.tdFileId,
+                tdMessageId: remote.tdMessageId ?? i.tdMessageId,
+              };
+            })
+          );
+          setViewerItem((prev) => {
+            if (!prev || prev.id !== item.id) return prev;
+            const nextTargets = Array.from(new Set([...deriveUploadedTargets(prev), targetSrc]));
+            return {
+              ...prev,
+              backedUpAtMs: doneAt,
+              syncStatus: 'uploaded',
+              uploadProgress: 100,
+              uploadedTargets: nextTargets,
+              presenceState: hasLocal ? 'both' : 'cloud_only',
+              tdFileId: remote.tdFileId ?? prev.tdFileId,
+              tdMessageId: remote.tdMessageId ?? prev.tdMessageId,
+            };
+          });
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.id === txId
+                ? { ...t, transferredBytes: item.sizeBytes, status: 'Selesai', updatedAt: doneAt }
+                : t
+            )
+          );
+          recordActivity('backup', item.name, targetSrc, item.sizeBytes, dest.folder || remote.locationName);
+          addLog('OK', `Backed up ${item.name} -> ${remote.locationName}`);
+          successCount++;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Gagal mencadangkan berkas.';
+          lastErr = msg;
+          setItems((prev) =>
+            prev.map((i) =>
+              i.id === item.id
+                ? {
+                    ...i,
+                    syncStatus: 'failed',
+                    uploadProgress: undefined,
+                    activeUploadTarget: undefined,
+                    failedTarget: targetSrc,
+                    failedReason: msg,
+                  }
+                : i
+            )
+          );
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.id === txId ? { ...t, status: 'Gagal', error: msg, updatedAt: Date.now() } : t
+            )
+          );
+          addLog('ERR', `Backup failed for ${item.name} (${targetLabel}): ${msg}`);
+        }
       }
+
       setBatchMode(false);
-      addLog('OK', `Backed up ${files.length} item(s) to ${locName}.`);
-      showToast(`${files.length} item berhasil dicadangkan ke ${locName}.`);
+      if (successCount > 0) {
+        showToast(`${successCount} item berhasil dicadangkan ke ${targetLabel}.`);
+      } else if (lastErr) {
+        showToast(lastErr);
+      }
     },
     [
       expandFolderItems,
       tdAuth.activeChatId,
-      tdAuth.activeChatTitle,
-      channels,
+      performRealCloudUpload,
       setFolderAutoBackupTarget,
       recordActivity,
       setBatchMode,
@@ -2663,6 +3092,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       const maxBytes = settings.maxUploadMb * 1024 * 1024;
+      let okCount = 0;
       for (const file of files) {
         if (file.size > maxBytes) {
           showToast(`${file.name} melebihi batas unggah ${settings.maxUploadMb} MB.`);
@@ -2672,7 +3102,8 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const transferId = generateId('tx');
         const now = Date.now();
         const takenAtMs = file.lastModified && file.lastModified > 0 ? file.lastModified : now;
-        const resolvedFolder = dest.folder?.replace(/^\/+|\/+$/g, '') || buildArchiveFolder(settings.archivePattern, now);
+        const resolvedFolder =
+          dest.folder?.replace(/^\/+|\/+$/g, '') || buildArchiveFolder(settings.archivePattern, now);
         const destSource = dest.source;
         const chId = destSource === 'tdlib' ? (dest.chatId ?? tdAuth.activeChatId) : undefined;
         const channelKey = deriveChannelKey({ source: destSource, channelId: chId });
@@ -2719,23 +3150,23 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           createdAtMs: now,
           takenAtMs,
           modifiedAtMs: file.lastModified || now,
-          backedUpAtMs: isCloud ? now : null,
+          backedUpAtMs: null,
           sha256,
-          cloudId: destSource === 'tdlib' ? Math.floor(now % 100000000) : 0,
+          cloudId: 0,
           localPath: `${localFolderName}/${file.name}`,
           fileCount: 0,
-          remoteId: isCloud ? itemId : '',
+          remoteId: '',
           remoteSha: sha256.slice(0, 16),
           remoteExtra: '',
           channelId: chId,
           channelKey,
           mediaStatus: 'pending',
           syncStatus: targetCloud ? 'uploading' : 'idle',
-          uploadProgress: targetCloud ? 45 : undefined,
+          uploadProgress: targetCloud ? 10 : undefined,
           activeUploadTarget: targetCloud ? sourceLabel(targetCloud) : undefined,
-          uploadedTargets: isCloud ? [destSource] : [],
-          uploadedLocations: isCloud ? [targetLabel] : [],
-          presenceState: isCloud ? 'both' : 'local_only',
+          uploadedTargets: [],
+          uploadedLocations: [],
+          presenceState: 'local_only',
         };
 
         const meta = await validateAndCacheMedia(draftItem, file);
@@ -2752,45 +3183,91 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setItems((prev) => [finalItem, ...prev]);
         setCachedList((prev) => [...prev, itemId]);
 
-        if (targetCloud) {
-          await new Promise((r) => setTimeout(r, 260));
+        try {
+          if (targetCloud) {
+            const remote = await performRealCloudUpload({
+              targetSrc: targetCloud,
+              fileName: file.name,
+              mime,
+              folder: resolvedFolder,
+              blob: file,
+              sha256,
+              sizeBytes: file.size,
+              chatId: chId,
+              transferId,
+            });
+            setItems((prev) =>
+              prev.map((x) =>
+                x.id === itemId
+                  ? {
+                      ...x,
+                      cloudId: remote.cloudId || x.cloudId,
+                      remoteId: remote.remoteId || x.remoteId,
+                      remoteSha: remote.remoteSha || x.remoteSha,
+                      remoteExtra: remote.remoteExtra || x.remoteExtra,
+                      tdFileId: remote.tdFileId,
+                      tdMessageId: remote.tdMessageId,
+                      backedUpAtMs: Date.now(),
+                      syncStatus: 'uploaded',
+                      uploadProgress: 100,
+                      activeUploadTarget: undefined,
+                      uploadedTargets: Array.from(new Set([...(x.uploadedTargets ?? []), targetCloud])),
+                      uploadedLocations: Array.from(
+                        new Set([...(x.uploadedLocations ?? []), remote.locationName])
+                      ),
+                      presenceState: 'both',
+                    }
+                  : x
+              )
+            );
+          }
+
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.id === transferId
+                ? {
+                    ...t,
+                    transferredBytes: file.size,
+                    status: 'Selesai',
+                    updatedAt: Date.now(),
+                    itemId,
+                  }
+                : t
+            )
+          );
+          recordActivity('upload', file.name, destSource, file.size, targetLabel);
+          addLog('OK', `Uploaded ${file.name} -> ${targetLabel} (${meta.mediaStatus})`);
+          okCount++;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unggahan cloud gagal.';
           setItems((prev) =>
             prev.map((x) =>
               x.id === itemId
                 ? {
                     ...x,
-                    backedUpAtMs: Date.now(),
-                    syncStatus: 'uploaded',
-                    uploadProgress: 100,
+                    syncStatus: 'failed',
+                    uploadProgress: undefined,
                     activeUploadTarget: undefined,
-                    uploadedTargets: Array.from(new Set([...(x.uploadedTargets ?? []), targetCloud])),
-                    uploadedLocations: Array.from(
-                      new Set([...(x.uploadedLocations ?? []), sourceLabel(targetCloud)])
-                    ),
-                    presenceState: 'both',
+                    failedTarget: targetCloud,
+                    failedReason: msg,
                   }
                 : x
             )
           );
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.id === transferId
+                ? { ...t, status: 'Gagal', error: msg, updatedAt: Date.now(), itemId }
+                : t
+            )
+          );
+          addLog('ERR', `Upload failed for ${file.name}: ${msg}`);
+          showToast(msg);
         }
-
-        setTransfers((prev) =>
-          prev.map((t) =>
-            t.id === transferId
-              ? {
-                  ...t,
-                  transferredBytes: file.size,
-                  status: 'Selesai',
-                  updatedAt: Date.now(),
-                  itemId,
-                }
-              : t
-          )
-        );
-        recordActivity('upload', file.name, destSource, file.size, targetLabel);
-        addLog('OK', `Uploaded ${file.name} -> ${targetLabel} (${meta.mediaStatus})`);
       }
-      showToast(`${files.length} berkas berhasil diproses.`);
+      if (okCount > 0) {
+        showToast(`${okCount} berkas berhasil diunggah.`);
+      }
     },
     [
       setFolderAutoBackupTarget,
@@ -2800,6 +3277,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       tdAuth.activeChatTitle,
       channels,
       autoBackupRules,
+      performRealCloudUpload,
       recordActivity,
       addLog,
       showToast,
@@ -2898,19 +3376,38 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [recordActivity, addLog, showToast]
   );
 
-  const resolveItemBlob = useCallback(async (item: NxItem): Promise<Blob | null> => {
-    const localBlob = await getBlob(item.id);
-    if (localBlob) return localBlob;
-    if (item.source === 'github' && item.remoteExtra) {
-      const res = await fetch(item.remoteExtra);
-      if (res.ok) {
-        const b = await res.blob();
-        await putBlob(item.id, b);
+  const resolveItemBlob = useCallback(
+    async (item: NxItem): Promise<Blob | null> => {
+      const localBlob = await getBlob(item.id).catch(() => null);
+      if (localBlob) return localBlob;
+      if (item.contentUri && isNativeAndroid()) {
+        const read = await deviceReadBytes(item.contentUri, 25 * 1024 * 1024).catch(() => null);
+        if (read) {
+          return base64ToBlob(read.base64Data, item.mime || 'application/octet-stream');
+        }
+      }
+      if (item.source === 'gdrive' && item.remoteId && linkConfig.googleAccessToken.trim()) {
+        const b = await downloadGoogleDriveFile(
+          linkConfig.googleAccessToken.trim(),
+          item.remoteId,
+          item.mime
+        );
+        await putBlob(item.id, b).catch(() => undefined);
         return b;
       }
-    }
-    return null;
-  }, []);
+      if (item.source === 'github' && item.remoteExtra) {
+        const b = await downloadGitHubRawFile(
+          item.remoteExtra,
+          linkConfig.githubToken,
+          item.mime || 'application/octet-stream'
+        );
+        await putBlob(item.id, b).catch(() => undefined);
+        return b;
+      }
+      return null;
+    },
+    [linkConfig.googleAccessToken, linkConfig.githubToken]
+  );
 
   const downloadItem = useCallback(
     async (item: NxItem) => {
@@ -2922,7 +3419,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           direction: 'download',
           fileName: item.name,
           source: item.source,
-          target: 'Perangkat (Downloads)',
+          target: 'Perangkat (Downloads/Nexora Cloud)',
           sizeBytes: item.sizeBytes,
           transferredBytes: 0,
           status: 'Berjalan',
@@ -2934,11 +3431,62 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       ]);
 
       try {
+        if (isNativeAndroid()) {
+          if (item.source === 'tdlib' && item.tdFileId) {
+            const res = await tdDownloadFile({
+              fileId: item.tdFileId,
+              fileName: item.name,
+              mimeType: item.mime,
+              saveToDownloads: true,
+              transferId: txId,
+            });
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === txId
+                  ? { ...t, transferredBytes: res.sizeBytes, status: 'Selesai', updatedAt: Date.now() }
+                  : t
+              )
+            );
+            recordActivity('download', item.name, item.source, res.sizeBytes, item.folder);
+            addLog('OK', `Downloaded TDLib file to ${res.downloadsUri}`);
+            showToast(`Tersimpan di Downloads/Nexora Cloud/${item.name}`);
+            return;
+          }
+          if (item.contentUri) {
+            await deviceSaveToDownloads({
+              fileName: item.name,
+              mimeType: item.mime,
+              contentUri: item.contentUri,
+            });
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === txId
+                  ? { ...t, transferredBytes: item.sizeBytes, status: 'Selesai', updatedAt: Date.now() }
+                  : t
+              )
+            );
+            recordActivity('download', item.name, item.source, item.sizeBytes, item.folder);
+            showToast(`Tersimpan di Downloads/Nexora Cloud/${item.name}`);
+            return;
+          }
+        }
+
         const blob = await resolveItemBlob(item);
         if (!blob) {
-          throw new Error('Konten berkas tidak tersedia offline.');
+          throw new Error('Konten berkas tidak tersedia untuk diunduh.');
         }
-        triggerBrowserDownload(blob, item.name);
+        if (isNativeAndroid()) {
+          const b64 = await blobToBase64(blob);
+          await deviceSaveToDownloads({
+            fileName: item.name,
+            mimeType: item.mime,
+            base64Data: b64,
+          });
+          showToast(`Tersimpan di Downloads/Nexora Cloud/${item.name}`);
+        } else {
+          triggerBrowserDownload(blob, item.name);
+          showToast(`Mengunduh ${item.name}…`);
+        }
         setTransfers((prev) =>
           prev.map((t) =>
             t.id === txId
@@ -2948,7 +3496,6 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         );
         recordActivity('download', item.name, item.source, item.sizeBytes, item.folder);
         addLog('OK', `Downloaded ${item.name}`);
-        showToast(`Mengunduh ${item.name}…`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unduhan gagal.';
         setTransfers((prev) =>
@@ -3371,10 +3918,65 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [channels, switchChannelIndex, showToast]
   );
 
+  const syncTdChats = useCallback(async () => {
+    if (!isNativeAndroid()) return;
+    try {
+      const res = await tdGetChats(100);
+      if (res.chats.length > 0) {
+        setChannels(
+          res.chats.map((c) => ({
+            chatId: c.chatId,
+            title: c.title,
+            type: c.type,
+            memberCount: c.memberCount,
+            canPost: c.canPost,
+            forumTopics: c.forumTopics ?? [],
+          }))
+        );
+        addLog('OK', `TDLib chats loaded: ${res.chats.length} chat/channel`);
+      }
+    } catch (err) {
+      addLog('WARN', `TDLib getChats: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [addLog]);
+
   const createStorageChannel = useCallback(
     (title: string) => {
       const clean = title.trim();
       if (!clean) return;
+      if (isNativeAndroid()) {
+        if (tdAuth.step !== 'Ready') {
+          showToast('Masuk ke Telegram TDLib terlebih dahulu untuk membuat channel asli.');
+          return;
+        }
+        void (async () => {
+          try {
+            const created = await tdCreatePrivateChannel(clean);
+            const newCh: TdChannelInfo = {
+              chatId: created.chatId,
+              title: created.title,
+              type: 'channel',
+              memberCount: 1,
+              canPost: true,
+              forumTopics: [],
+            };
+            setChannels((prev) => [newCh, ...prev.filter((c) => c.chatId !== newCh.chatId)]);
+            setTdAuth((prev) => ({
+              ...prev,
+              activeChatId: newCh.chatId,
+              activeChatTitle: newCh.title,
+            }));
+            addLog('OK', `Created real Telegram private channel: ${newCh.title} (${newCh.chatId})`);
+            showToast(`Channel Telegram "${newCh.title}" dibuat & diaktifkan.`);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Gagal membuat channel Telegram.';
+            addLog('ERR', msg);
+            showToast(msg);
+          }
+        })();
+        return;
+      }
+
       const newCh: TdChannelInfo = {
         chatId: -1000000000 - Math.floor(Math.random() * 900000),
         title: clean,
@@ -3385,16 +3987,49 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       };
       setChannels((prev) => [...prev, newCh]);
       setTdAuth((prev) => ({ ...prev, activeChatId: newCh.chatId, activeChatTitle: newCh.title }));
-      addLog('OK', `Created isolated Telegram storage channel: ${clean}`);
+      addLog('OK', `Created Telegram channel entry: ${clean}`);
       showToast(`Channel penyimpanan "${clean}" dibuat & diaktifkan.`);
     },
-    [addLog, showToast]
+    [tdAuth.step, addLog, showToast]
   );
 
   const connectManualChannel = useCallback(
     (chatIdInput: string, titleInput?: string) => {
       const raw = chatIdInput.trim();
       if (!raw) return;
+      if (isNativeAndroid() && tdAuth.step === 'Ready') {
+        void (async () => {
+          try {
+            const found = await tdSearchChat(raw);
+            const newCh: TdChannelInfo = {
+              chatId: found.chatId,
+              title: titleInput?.trim() || found.title || raw,
+              type: found.type || 'channel',
+              memberCount: found.memberCount || 1,
+              canPost: found.canPost,
+              forumTopics: found.forumTopics ?? [],
+            };
+            setChannels((prev) => {
+              if (prev.some((c) => c.chatId === newCh.chatId)) return prev;
+              return [...prev, newCh];
+            });
+            setTdAuth((prev) => ({
+              ...prev,
+              activeChatId: newCh.chatId,
+              activeChatTitle: newCh.title,
+            }));
+            addLog('OK', `Connected TDLib chat: ${newCh.title} (${newCh.chatId})`);
+            showToast(`Chat Telegram "${newCh.title}" terhubung & aktif.`);
+            switchChannelIndex(`tdlib:${newCh.chatId}`);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Chat tidak ditemukan di Telegram.';
+            addLog('ERR', msg);
+            showToast(msg);
+          }
+        })();
+        return;
+      }
+
       const numeric = Number(raw);
       const chatId =
         Number.isFinite(numeric) && /^-?\d+$/.test(raw)
@@ -3419,7 +4054,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       addLog('OK', `Connected storage chat target: ${title} (${chatId})`);
       showToast(`Chat penyimpanan "${title}" terhubung & aktif.`);
     },
-    [addLog, showToast]
+    [tdAuth.step, switchChannelIndex, addLog, showToast]
   );
 
   const importForumTopics = useCallback(
@@ -3570,9 +4205,24 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const apiIdOk = /^\d+$/.test(tg.apiId.trim()) && Number(tg.apiId.trim()) > 0;
         const apiHashOk = /^[a-fA-F0-9]{32}$/.test(tg.apiHash.trim());
         const botToken = tg.botToken.trim();
+        const nativeParts: string[] = [];
+        if (isNativeAndroid()) {
+          try {
+            const tRes = await tdTestConnection(tg.apiId.trim(), tg.apiHash.trim());
+            nativeParts.push(tRes.message);
+            if (!tRes.ok && !botToken) {
+              addLog('ERR', tRes.message);
+              return { ok: false, message: tRes.message };
+            }
+          } catch (err) {
+            nativeParts.push(err instanceof Error ? err.message : 'TDLib native gagal');
+          }
+        }
         if (!botToken) {
           if (apiIdOk && apiHashOk) {
-            const msg = `Format API ID (${tg.apiId.trim()}) & API Hash (32 hex) valid. Isi Bot Token untuk uji live Bot API.`;
+            const msg = nativeParts.length
+              ? nativeParts.join(' · ')
+              : `Format API ID (${tg.apiId.trim()}) & API Hash (32 hex) valid. Isi Bot Token untuk uji Bot API.`;
             addLog('OK', msg);
             return { ok: true, message: msg };
           }
@@ -3586,7 +4236,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             result?: { username?: string; first_name?: string; id?: number };
           };
           const botName = res.result?.username ? `@${res.result.username}` : res.result?.first_name || 'Bot';
-          const msg = `Terhubung ke Telegram Bot ${botName} (ID: ${res.result?.id ?? '—'})${apiIdOk && apiHashOk ? ' · API ID/Hash valid' : ''}.`;
+          const msg = `Terhubung ke Bot ${botName} (ID: ${res.result?.id ?? '—'})${nativeParts.length ? ` · ${nativeParts.join(' ')}` : ''}`;
           addLog('OK', msg);
           return { ok: true, message: msg };
         } catch (err) {
@@ -3604,18 +4254,9 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
         if (token) {
           try {
-            const res = await fetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)', {
-              headers: { Authorization: `Bearer ${token}` },
-            });
-            if (!res.ok) {
-              throw new Error(`Google Drive API HTTP ${res.status}`);
-            }
-            const json = (await res.json()) as {
-              user?: { emailAddress?: string; displayName?: string };
-            };
-            const email = json.user?.emailAddress || json.user?.displayName || 'Akun Google';
-            setLinkConfig((prev) => ({ ...prev, googleConnected: true, googleEmail: email }));
-            const msg = `Terhubung ke Google Drive: ${email}`;
+            const info = await testGoogleDriveToken(token);
+            setLinkConfig((prev) => ({ ...prev, googleConnected: true, googleEmail: info.email }));
+            const msg = `Terhubung ke Google Drive: ${info.email}`;
             addLog('OK', msg);
             return { ok: true, message: msg };
           } catch (err) {
@@ -3652,14 +4293,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           addLog('OK', res.summary);
           return { ok: true, message: res.summary };
         }
-        const res = await fetch(`${apiBase}/user`, {
-          headers: {
-            Accept: 'application/vnd.github+json',
-            Authorization: `Bearer ${token}`,
-          },
-        });
-        if (!res.ok) throw new Error(`GitHub PAT ditolak (HTTP ${res.status})`);
-        const user = (await res.json()) as { login?: string };
+        const user = await verifyGitHubUser(token, apiBase);
         const msg = `PAT valid untuk akun GitHub @${user.login ?? 'user'}. Tambahkan username/nama-repo untuk sinkron berkas.`;
         setLinkConfig((prev) => ({
           ...prev,
@@ -3678,6 +4312,407 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     },
     [tgConfig, linkConfig, addLog]
   );
+
+  // ======================================================================
+  // Real Android Native Controllers (MediaStore, Storage, TDLib, Biometric)
+  // ======================================================================
+
+  const refreshDeviceStorageStats = useCallback(async () => {
+    if (!isNativeAndroid()) return;
+    try {
+      const stats = await deviceGetStorageStats();
+      setDeviceStorageStats(stats);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const scanDeviceMediaNow = useCallback(
+    async (requestPermission = true): Promise<number> => {
+      if (!isNativeAndroid()) {
+        showToast('Pemindaian MediaStore otomatis tersedia di APK Android.');
+        return 0;
+      }
+      try {
+        let granted = (await deviceCheckPerms()).granted;
+        if (!granted && requestPermission) {
+          granted = (await deviceRequestPerms()).granted;
+        }
+        if (!granted) {
+          showToast('Izin akses foto & video perangkat ditolak.');
+          return 0;
+        }
+        const res = await deviceScanMedia(400);
+        const scanned: NxItem[] = res.items.map((m) => {
+          const isVideo = (m.mime || '').startsWith('video/');
+          const isDisguised = /\.(zip|rar|7z|tar|gz|apk)\.(mp4|mov|mkv|avi|jpg|png)$/i.test(
+            m.name
+          );
+          return {
+            id: `lokal:ms:${m.mediaId}`,
+            isFolder: false,
+            source: 'lokal',
+            name: m.name,
+            folder: m.bucket || 'Kamera',
+            localFolder: m.bucket || 'Kamera',
+            sizeBytes: m.sizeBytes,
+            mime: m.mime || inferMimeFromName(m.name),
+            dateText: formatDateTime(m.takenAtMs),
+            createdAtMs: m.takenAtMs,
+            takenAtMs: m.takenAtMs,
+            modifiedAtMs: m.modifiedAtMs || m.takenAtMs,
+            backedUpAtMs: null,
+            sha256: '',
+            cloudId: 0,
+            localPath: m.localPath || `${m.bucket}/${m.name}`,
+            contentUri: m.contentUri,
+            fileCount: 0,
+            remoteId: '',
+            remoteSha: '',
+            remoteExtra: '',
+            channelKey: 'lokal:device',
+            mediaStatus: isDisguised
+              ? 'disguised_archive'
+              : isVideo
+                ? 'verified_video'
+                : 'verified_photo',
+            detectedMime: isDisguised ? 'application/zip' : m.mime,
+            detectedSignature: isDisguised ? 'ZIP Disguised' : m.mime,
+            width: m.width || undefined,
+            height: m.height || undefined,
+            durationSec: m.durationSec || undefined,
+            syncStatus: 'idle',
+            uploadedTargets: [],
+            presenceState: 'local_only',
+          };
+        });
+
+        setItems((prev) => {
+          const existingMap = new Map(prev.map((i) => [i.id, i]));
+          const mergedScanned = scanned.map((s) => {
+            const old = existingMap.get(s.id);
+            return old
+              ? {
+                  ...s,
+                  backedUpAtMs: old.backedUpAtMs,
+                  syncStatus: old.syncStatus,
+                  uploadedTargets: old.uploadedTargets,
+                  uploadedLocations: old.uploadedLocations,
+                  presenceState: old.presenceState,
+                  inSafeVault: old.inSafeVault,
+                  channelId: old.channelId,
+                  tdFileId: old.tdFileId,
+                  tdMessageId: old.tdMessageId,
+                  sha256: old.sha256,
+                }
+              : s;
+          });
+          const nonMediaStore = prev.filter((i) => !i.id.startsWith('lokal:ms:'));
+          return [...mergedScanned, ...nonMediaStore];
+        });
+        addLog('OK', `Android MediaStore scanned ${scanned.length} local photo/video items.`);
+        if (requestPermission) {
+          showToast(`${scanned.length} foto & video perangkat dimuat.`);
+        }
+        return scanned.length;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal memindai media perangkat.';
+        addLog('ERR', msg);
+        if (requestPermission) showToast(msg);
+        return 0;
+      }
+    },
+    [addLog, showToast]
+  );
+
+  const startNativeTdlib = useCallback(async () => {
+    if (!isNativeAndroid()) {
+      showToast('TDLib MTProto native berjalan di APK Android.');
+      return;
+    }
+    try {
+      const status = await tdStart({
+        apiId: tgConfig.apiId,
+        apiHash: tgConfig.apiHash,
+        useTestDc: tgConfig.useTestDc,
+        proxyType: tgConfig.proxyType,
+        proxyHost: tgConfig.proxyHost,
+        proxyPort: tgConfig.proxyPort,
+        proxySecret: tgConfig.proxySecret,
+        proxyUser: tgConfig.proxyUser,
+        proxyPass: tgConfig.proxyPass,
+      });
+      setTdAuth((prev) => ({
+        ...prev,
+        step: (status.step as TdAuthSession['step']) || prev.step,
+        displayName: status.displayName || prev.displayName,
+        username: status.username || prev.username,
+        phone: status.phone || prev.phone,
+        qrLink: status.qrLink || prev.qrLink,
+        passwordHint: status.passwordHint || prev.passwordHint,
+        error: status.error || '',
+        nativeLinked: status.linked,
+      }));
+      addLog('OK', `TDLib native started (${status.step}, linked=${status.linked})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal memulai TDLib.';
+      addLog('ERR', msg);
+      showToast(msg);
+    }
+  }, [tgConfig, addLog, showToast]);
+
+  const submitTdPhone = useCallback(
+    async (phone: string) => {
+      if (!isNativeAndroid()) {
+        setTdAuth((prev) => ({ ...prev, step: 'WaitCode', phone }));
+        return;
+      }
+      await tdStart({
+        apiId: tgConfig.apiId,
+        apiHash: tgConfig.apiHash,
+        useTestDc: tgConfig.useTestDc,
+        proxyType: tgConfig.proxyType,
+        proxyHost: tgConfig.proxyHost,
+        proxyPort: tgConfig.proxyPort,
+        proxySecret: tgConfig.proxySecret,
+        proxyUser: tgConfig.proxyUser,
+        proxyPass: tgConfig.proxyPass,
+      }).catch(() => undefined);
+      const status = await tdSubmitPhone(phone);
+      setTdAuth((prev) => ({
+        ...prev,
+        step: (status.step as TdAuthSession['step']) || 'WaitCode',
+        phone: status.phone || phone,
+      }));
+      addLog('INFO', `TDLib OTP requested for ${phone}`);
+    },
+    [tgConfig, addLog]
+  );
+
+  const submitTdCode = useCallback(
+    async (code: string) => {
+      if (!isNativeAndroid()) {
+        setTdAuth((prev) => ({ ...prev, step: 'Ready', displayName: prev.displayName || 'Telegram Web' }));
+        return;
+      }
+      const status = await tdSubmitCode(code);
+      setTdAuth((prev) => ({
+        ...prev,
+        step: (status.step as TdAuthSession['step']) || prev.step,
+        displayName: status.displayName || prev.displayName,
+        username: status.username || prev.username,
+        passwordHint: status.passwordHint || prev.passwordHint,
+      }));
+      if (status.step === 'Ready') await syncTdChats();
+    },
+    [syncTdChats]
+  );
+
+  const submitTdPassword = useCallback(
+    async (password: string) => {
+      if (!isNativeAndroid()) {
+        setTdAuth((prev) => ({ ...prev, step: 'Ready' }));
+        return;
+      }
+      const status = await tdSubmitPassword(password);
+      setTdAuth((prev) => ({
+        ...prev,
+        step: (status.step as TdAuthSession['step']) || prev.step,
+        displayName: status.displayName || prev.displayName,
+        username: status.username || prev.username,
+      }));
+      if (status.step === 'Ready') await syncTdChats();
+    },
+    [syncTdChats]
+  );
+
+  const requestTdQr = useCallback(async () => {
+    if (!isNativeAndroid()) {
+      showToast('Login QR MTProto native tersedia di APK Android.');
+      return;
+    }
+    await tdStart({
+      apiId: tgConfig.apiId,
+      apiHash: tgConfig.apiHash,
+      useTestDc: tgConfig.useTestDc,
+      proxyType: tgConfig.proxyType,
+      proxyHost: tgConfig.proxyHost,
+      proxyPort: tgConfig.proxyPort,
+      proxySecret: tgConfig.proxySecret,
+      proxyUser: tgConfig.proxyUser,
+      proxyPass: tgConfig.proxyPass,
+    }).catch(() => undefined);
+    const status = await tdRequestQr();
+    setTdAuth((prev) => ({
+      ...prev,
+      step: (status.step as TdAuthSession['step']) || 'WaitQr',
+      qrLink: status.qrLink || prev.qrLink,
+    }));
+  }, [tgConfig, showToast]);
+
+  const registerTdUser = useCallback(
+    async (firstName: string, lastName = '') => {
+      if (!isNativeAndroid()) {
+        setTdAuth((prev) => ({
+          ...prev,
+          step: 'Ready',
+          displayName: `${firstName} ${lastName}`.trim(),
+        }));
+        return;
+      }
+      const status = await tdRegisterUser(firstName, lastName);
+      setTdAuth((prev) => ({
+        ...prev,
+        step: (status.step as TdAuthSession['step']) || 'Ready',
+        displayName: status.displayName || `${firstName} ${lastName}`.trim(),
+      }));
+      if (status.step === 'Ready') await syncTdChats();
+    },
+    [syncTdChats]
+  );
+
+  const syncTdChannelHistory = useCallback(
+    async (chatId: number, signal?: AbortSignal) => {
+      if (!isNativeAndroid() || tdAuth.step !== 'Ready') return;
+      const hist = await tdGetChatHistory(chatId, 250);
+      if (signal?.aborted) return;
+      const mapped: NxItem[] = hist.items.map((h) => ({
+        id: `tdlib:${chatId}:${h.messageId}`,
+        isFolder: false,
+        source: 'tdlib',
+        name: h.name,
+        folder: h.folder || '',
+        sizeBytes: h.sizeBytes,
+        mime: h.mime || inferMimeFromName(h.name),
+        dateText: formatDateTime(h.dateMs || Date.now()),
+        createdAtMs: h.dateMs || Date.now(),
+        takenAtMs: h.dateMs || Date.now(),
+        modifiedAtMs: h.dateMs || Date.now(),
+        backedUpAtMs: h.dateMs || Date.now(),
+        sha256: h.sha256 || '',
+        cloudId: h.messageId,
+        localPath: h.localPath || null,
+        fileCount: 0,
+        remoteId: String(h.messageId),
+        remoteSha: (h.sha256 || '').slice(0, 16),
+        remoteExtra: '',
+        channelId: chatId,
+        channelKey: `tdlib:${chatId}`,
+        tdFileId: h.fileId,
+        tdMessageId: h.messageId,
+        width: h.width || undefined,
+        height: h.height || undefined,
+        durationSec: h.durationSec || undefined,
+        syncStatus: 'uploaded',
+        uploadedTargets: ['tdlib'],
+        presenceState: h.localPath ? 'both' : 'cloud_only',
+      }));
+      setItems((prev) => {
+        const keep = prev.filter((p) => !(p.source === 'tdlib' && (p.channelId ?? 0) === chatId && p.tdMessageId));
+        return [...mapped, ...keep];
+      });
+    },
+    [tdAuth.step]
+  );
+
+  const logoutTdlib = useCallback(async () => {
+    if (isNativeAndroid()) {
+      await tdLogout().catch(() => undefined);
+    }
+    setTdAuth(DEFAULT_TD_AUTH);
+    showToast('Keluar dari sesi Telegram.');
+  }, [showToast]);
+
+  const resetTdlibSession = useCallback(async () => {
+    if (isNativeAndroid()) {
+      await tdResetSession().catch(() => undefined);
+    }
+    setTdAuth(DEFAULT_TD_AUTH);
+    showToast('Database sesi TDLib lokal dibersihkan.');
+  }, [showToast]);
+
+  const unlockSafeWithBiometric = useCallback(async (): Promise<boolean> => {
+    if (!isNativeAndroid()) return false;
+    const res = await deviceAuthenticateBiometric(
+      'Buka Folder Aman',
+      'Gunakan sidik jari atau biometrik perangkat untuk membuka brankas'
+    );
+    if (res.authenticated) {
+      setIsSafeUnlocked(true);
+      addLog('INFO', 'Safe Vault unlocked via Android BiometricPrompt.');
+      showToast('Folder Aman dibuka dengan biometrik.');
+      return true;
+    }
+    return false;
+  }, [addLog, showToast]);
+
+  // Native Android listeners (TDLib Auth + Real Progress + Initial MediaStore scan)
+  useEffect(() => {
+    if (!vaultHydrated || !isNativeAndroid()) return;
+    let alive = true;
+    let authHandle: { remove: () => Promise<void> } | null = null;
+    let progHandle: { remove: () => Promise<void> } | null = null;
+
+    const boot = async () => {
+      authHandle = await onTdAuthUpdate((status) => {
+        if (!alive) return;
+        setTdAuth((prev) => ({
+          ...prev,
+          step: (status.step as TdAuthSession['step']) || prev.step,
+          displayName: status.displayName || prev.displayName,
+          username: status.username || prev.username,
+          phone: status.phone || prev.phone,
+          qrLink: status.qrLink ?? prev.qrLink,
+          passwordHint: status.passwordHint ?? prev.passwordHint,
+          error: status.error || '',
+          nativeLinked: status.linked,
+        }));
+        if (status.step === 'Ready') {
+          void syncTdChats();
+        }
+      }).catch(() => null);
+
+      progHandle = await onTdTransferProgress((p) => {
+        if (!alive) return;
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.id === p.transferId
+              ? { ...t, transferredBytes: p.bytesDone, sizeBytes: p.bytesTotal || t.sizeBytes }
+              : t
+          )
+        );
+        setItems((prev) =>
+          prev.map((it) =>
+            it.syncStatus === 'uploading' && (it.tdFileId === p.fileId || p.transferId.includes(it.id))
+              ? { ...it, uploadProgress: Math.max(5, Math.min(99, p.progressPct)) }
+              : it
+          )
+        );
+      }).catch(() => null);
+
+      if (!nativeBootstrappedRef.current) {
+        nativeBootstrappedRef.current = true;
+        void refreshDeviceStorageStats();
+        void scanDeviceMediaNow(true);
+        if (tgConfig.apiId.trim() && tgConfig.apiHash.trim().length === 32) {
+          const st = await tdGetStatus().catch(() => null);
+          if (!st || st.step === 'LoggedOut') {
+            void startNativeTdlib();
+          } else if (st.step === 'Ready') {
+            void syncTdChats();
+          }
+        }
+      }
+    };
+
+    void boot();
+    return () => {
+      alive = false;
+      void authHandle?.remove();
+      void progHandle?.remove();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vaultHydrated]);
 
   const dismissStartupPrompt = useCallback(() => {
     setStartupPromptDismissed(true);
@@ -4111,6 +5146,21 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     logs,
     addLog,
     clearLogs,
+    nativeAndroid,
+    deviceStorageStats,
+    scanDeviceMediaNow,
+    refreshDeviceStorageStats,
+    startNativeTdlib,
+    submitTdPhone,
+    submitTdCode,
+    submitTdPassword,
+    requestTdQr,
+    registerTdUser,
+    syncTdChats,
+    syncTdChannelHistory,
+    logoutTdlib,
+    resetTdlibSession,
+    unlockSafeWithBiometric,
   };
 
   return <NexoraContext.Provider value={value}>{children}</NexoraContext.Provider>;

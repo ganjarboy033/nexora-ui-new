@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Delete,
+  Fingerprint,
   FolderLock,
   Lock,
   Play,
@@ -106,6 +107,8 @@ export const SafeVaultView: React.FC = () => {
     settings,
     openViewer,
     showToast,
+    nativeAndroid,
+    unlockSafeWithBiometric,
   } = useNexora();
 
   const [pinEntry, setPinEntry] = useState('');
@@ -268,6 +271,17 @@ export const SafeVaultView: React.FC = () => {
               {!hasSafePin && setupStage === 'create' ? 'Lanjut' : 'Buka'}
             </button>
           </div>
+
+          {nativeAndroid && hasSafePin && (
+            <button
+              type="button"
+              onClick={() => void unlockSafeWithBiometric()}
+              className="w-full max-w-[260px] mx-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-2xl border border-[var(--nx-border)] bg-[var(--nx-surface-variant)]/50 hover:bg-[var(--nx-primary-container)]/50 text-xs font-semibold text-[var(--nx-text)]"
+            >
+              <Fingerprint className="w-4 h-4 text-[var(--nx-primary)]" />
+              Buka dengan Sidik Jari / Biometrik
+            </button>
+          )}
         </div>
       </div>
     );

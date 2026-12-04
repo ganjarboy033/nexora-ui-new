@@ -10,6 +10,9 @@
     "preview": "vite --host 0.0.0.0 --port 3000"
   },
   "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/cli": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
     "jszip": "^3.10.1",
     "lucide-react": "^0.511.0",
     "qrcode": "^1.5.4",

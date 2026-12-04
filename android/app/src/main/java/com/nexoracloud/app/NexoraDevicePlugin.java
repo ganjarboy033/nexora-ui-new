@@ -1,0 +1,447 @@
+package com.nexoracloud.app;
+
+import android.Manifest;
+import android.content.ContentResolver;
+import android.content.ContentUris;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.hardware.biometrics.BiometricPrompt;
+import android.net.Uri;
+import android.os.Build;
+import android.os.CancellationSignal;
+import android.os.Environment;
+import android.os.StatFs;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
+import android.provider.MediaStore;
+import android.util.Base64;
+import android.util.Size;
+
+import androidx.core.content.ContextCompat;
+
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+@CapacitorPlugin(
+        name = "NexoraDevice",
+        permissions = {
+                @Permission(strings = {Manifest.permission.READ_MEDIA_IMAGES}, alias = "mediaImages"),
+                @Permission(strings = {Manifest.permission.READ_MEDIA_VIDEO}, alias = "mediaVideo"),
+                @Permission(strings = {Manifest.permission.READ_MEDIA_AUDIO}, alias = "mediaAudio"),
+                @Permission(strings = {Manifest.permission.READ_EXTERNAL_STORAGE}, alias = "legacyStorage")
+        }
+)
+public class NexoraDevicePlugin extends Plugin {
+
+    private final ExecutorService executor = Executors.newCachedThreadPool();
+
+    private boolean hasMediaAccess() {
+        Context ctx = getContext();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+                    || ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED;
+        }
+        return ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @PluginMethod
+    public void checkMediaPermissions(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("granted", hasMediaAccess());
+        res.put("sdkInt", Build.VERSION.SDK_INT);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void requestMediaPermissions(PluginCall call) {
+        if (hasMediaAccess()) {
+            JSObject res = new JSObject();
+            res.put("granted", true);
+            call.resolve(res);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            requestPermissionForAliases(new String[]{"mediaImages", "mediaVideo", "mediaAudio"}, call, "mediaPermCallback");
+        } else {
+            requestPermissionForAliases(new String[]{"legacyStorage"}, call, "mediaPermCallback");
+        }
+    }
+
+    @PermissionCallback
+    private void mediaPermCallback(PluginCall call) {
+        boolean granted = hasMediaAccess()
+                || getPermissionState("mediaImages") == PermissionState.GRANTED
+                || getPermissionState("mediaVideo") == PermissionState.GRANTED
+                || getPermissionState("legacyStorage") == PermissionState.GRANTED;
+        JSObject res = new JSObject();
+        res.put("granted", granted);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void scanDeviceMedia(PluginCall call) {
+        Integer limitObj = call.getInt("limit", 400);
+        int maxCount = limitObj != null ? Math.max(20, Math.min(2000, limitObj)) : 400;
+
+        if (!hasMediaAccess()) {
+            call.reject("Izin akses media perangkat belum diberikan.");
+            return;
+        }
+
+        executor.execute(() -> {
+            try {
+                JSArray items = new JSArray();
+                ContentResolver cr = getContext().getContentResolver();
+
+                // 1. Scan Photos
+                queryMediaStore(cr, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, maxCount, items);
+
+                // 2. Scan Videos
+                if (items.length() < maxCount) {
+                    queryMediaStore(cr, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, maxCount - items.length(), items);
+                }
+
+                JSObject res = new JSObject();
+                res.put("items", items);
+                res.put("count", items.length());
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject(e.getMessage());
+            }
+        });
+    }
+
+    private void queryMediaStore(ContentResolver cr, Uri collection, boolean isVideo, int limit, JSArray out) {
+        String[] projection = new String[]{
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_TAKEN,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+                MediaStore.MediaColumns.WIDTH,
+                MediaStore.MediaColumns.HEIGHT,
+                MediaStore.MediaColumns.DATA,
+                isVideo ? MediaStore.Video.VideoColumns.DURATION : MediaStore.MediaColumns.DATE_ADDED
+        };
+
+        String sortOrder = MediaStore.MediaColumns.DATE_MODIFIED + " DESC";
+        try (Cursor cursor = cr.query(collection, projection, null, null, sortOrder)) {
+            if (cursor == null) return;
+            int idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID);
+            int nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME);
+            int mimeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE);
+            int sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE);
+            int takenCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN);
+            int modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+            int bucketCol = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME);
+            int wCol = cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH);
+            int hCol = cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT);
+            int dataCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATA);
+            int durCol = isVideo ? cursor.getColumnIndex(MediaStore.Video.VideoColumns.DURATION) : -1;
+
+            int count = 0;
+            while (cursor.moveToNext() && count < limit) {
+                long id = cursor.getLong(idCol);
+                String name = cursor.getString(nameCol);
+                if (name == null || name.isEmpty()) continue;
+                String mime = cursor.getString(mimeCol);
+                if (mime == null || mime.isEmpty()) mime = isVideo ? "video/mp4" : "image/jpeg";
+                long size = cursor.getLong(sizeCol);
+                long takenMs = takenCol >= 0 ? cursor.getLong(takenCol) : 0L;
+                long modSec = modCol >= 0 ? cursor.getLong(modCol) : 0L;
+                long tsMs = takenMs > 0L ? takenMs : (modSec > 0L ? modSec * 1000L : System.currentTimeMillis());
+                String bucket = bucketCol >= 0 ? cursor.getString(bucketCol) : "Kamera";
+                if (bucket == null || bucket.isEmpty()) bucket = "Kamera";
+                int width = wCol >= 0 ? cursor.getInt(wCol) : 0;
+                int height = hCol >= 0 ? cursor.getInt(hCol) : 0;
+                String dataPath = dataCol >= 0 ? cursor.getString(dataCol) : "";
+                long durMs = (durCol >= 0) ? cursor.getLong(durCol) : 0L;
+
+                Uri itemUri = ContentUris.withAppendedId(collection, id);
+
+                JSObject row = new JSObject();
+                row.put("mediaId", id);
+                row.put("contentUri", itemUri.toString());
+                row.put("name", name);
+                row.put("mime", mime);
+                row.put("sizeBytes", size);
+                row.put("takenAtMs", tsMs);
+                row.put("modifiedAtMs", modSec > 0L ? modSec * 1000L : tsMs);
+                row.put("bucket", bucket);
+                row.put("width", width);
+                row.put("height", height);
+                row.put("durationSec", durMs > 0L ? Math.round(durMs / 1000.0) : 0);
+                row.put("localPath", dataPath != null && !dataPath.isEmpty() ? dataPath : bucket + "/" + name);
+                out.put(row);
+                count++;
+            }
+        }
+    }
+
+    @PluginMethod
+    public void getMediaThumbnail(PluginCall call) {
+        String contentUriStr = call.getString("contentUri", "");
+        Integer maxSizeObj = call.getInt("maxSize", 360);
+        int maxSize = maxSizeObj != null ? maxSizeObj : 360;
+        if (contentUriStr == null || contentUriStr.isEmpty()) {
+            call.reject("contentUri kosong.");
+            return;
+        }
+        executor.execute(() -> {
+            try {
+                Uri uri = Uri.parse(contentUriStr);
+                ContentResolver cr = getContext().getContentResolver();
+                Bitmap bmp;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    bmp = cr.loadThumbnail(uri, new Size(maxSize, maxSize), null);
+                } else {
+                    long id = ContentUris.parseId(uri);
+                    String str = uri.toString();
+                    if (str.contains("/video/")) {
+                        bmp = MediaStore.Video.Thumbnails.getThumbnail(cr, id, MediaStore.Video.Thumbnails.MINI_KIND, null);
+                    } else {
+                        bmp = MediaStore.Images.Thumbnails.getThumbnail(cr, id, MediaStore.Images.Thumbnails.MINI_KIND, null);
+                    }
+                }
+                if (bmp == null) {
+                    JSObject res = new JSObject();
+                    res.put("dataUrl", "");
+                    call.resolve(res);
+                    return;
+                }
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                bmp.compress(Bitmap.CompressFormat.JPEG, 78, baos);
+                bmp.recycle();
+                String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                JSObject res = new JSObject();
+                res.put("dataUrl", "data:image/jpeg;base64," + b64);
+                call.resolve(res);
+            } catch (Exception e) {
+                JSObject res = new JSObject();
+                res.put("dataUrl", "");
+                call.resolve(res);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void readContentBytes(PluginCall call) {
+        String contentUriStr = call.getString("contentUri", "");
+        Integer maxBytesObj = call.getInt("maxBytes", 25 * 1024 * 1024);
+        int maxBytes = maxBytesObj != null ? maxBytesObj : 25 * 1024 * 1024;
+        if (contentUriStr == null || contentUriStr.isEmpty()) {
+            call.reject("contentUri kosong.");
+            return;
+        }
+        executor.execute(() -> {
+            try {
+                Uri uri = Uri.parse(contentUriStr);
+                try (InputStream in = getContext().getContentResolver().openInputStream(uri)) {
+                    if (in == null) {
+                        call.reject("Gagal membuka URI berkas.");
+                        return;
+                    }
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[32768];
+                    int n;
+                    int total = 0;
+                    while ((n = in.read(buf)) > 0) {
+                        if (total + n > maxBytes) {
+                            call.reject("Ukuran berkas melebihi batas pembacaan langsung (" + (maxBytes / (1024 * 1024)) + " MB).");
+                            return;
+                        }
+                        baos.write(buf, 0, n);
+                        total += n;
+                    }
+                    JSObject res = new JSObject();
+                    res.put("base64Data", Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP));
+                    res.put("sizeBytes", total);
+                    call.resolve(res);
+                }
+            } catch (Exception e) {
+                call.reject(e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getStorageStats(PluginCall call) {
+        executor.execute(() -> {
+            try {
+                StatFs stat = new StatFs(Environment.getDataDirectory().getAbsolutePath());
+                long total = Math.max(0L, stat.getTotalBytes());
+                long avail = Math.max(0L, stat.getAvailableBytes());
+                long used = Math.max(0L, total - avail);
+
+                JSArray vols = new JSArray();
+                JSObject internal = new JSObject();
+                internal.put("id", "internal");
+                internal.put("label", "Penyimpanan Internal");
+                internal.put("kind", "Internal");
+                internal.put("totalBytes", total);
+                internal.put("availableBytes", avail);
+                internal.put("usedBytes", used);
+                vols.put(internal);
+
+                StorageManager sm = (StorageManager) getContext().getSystemService(Context.STORAGE_SERVICE);
+                if (sm != null) {
+                    List<StorageVolume> list = sm.getStorageVolumes();
+                    for (int i = 0; i < list.size(); i++) {
+                        StorageVolume sv = list.get(i);
+                        if (!sv.isRemovable() || sv.isPrimary()) continue;
+                        JSObject rv = new JSObject();
+                        rv.put("id", "removable_" + i);
+                        rv.put("label", sv.getDescription(getContext()));
+                        rv.put("kind", "SD Card / OTG");
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && sv.getDirectory() != null) {
+                            try {
+                                StatFs rs = new StatFs(sv.getDirectory().getAbsolutePath());
+                                long rt = rs.getTotalBytes();
+                                long ra = rs.getAvailableBytes();
+                                rv.put("totalBytes", rt);
+                                rv.put("availableBytes", ra);
+                                rv.put("usedBytes", Math.max(0L, rt - ra));
+                            } catch (Throwable ignored) {}
+                        }
+                        vols.put(rv);
+                    }
+                }
+
+                JSObject res = new JSObject();
+                res.put("internalTotalBytes", total);
+                res.put("internalAvailableBytes", avail);
+                res.put("internalUsedBytes", used);
+                res.put("volumes", vols);
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject(e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void saveBase64ToDownloads(PluginCall call) {
+        String fileName = call.getString("fileName", "nexora-download.bin");
+        String mimeType = call.getString("mimeType", "application/octet-stream");
+        String base64Data = call.getString("base64Data", "");
+        String contentUri = call.getString("contentUri", "");
+        executor.execute(() -> {
+            try {
+                byte[] bytes = null;
+                if (base64Data != null && !base64Data.isEmpty()) {
+                    bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                }
+                String safeName = (fileName != null && !fileName.isEmpty()) ? fileName : "nexora-file";
+                String mime = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "application/octet-stream";
+
+                String savedUri;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                    cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Nexora Cloud");
+                    ContentResolver cr = getContext().getContentResolver();
+                    Uri dst = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (dst == null) throw new IllegalStateException("Gagal menulis ke Downloads.");
+                    try (OutputStream out = cr.openOutputStream(dst)) {
+                        if (out == null) throw new IllegalStateException("OutputStream null.");
+                        if (bytes != null) {
+                            out.write(bytes);
+                        } else if (contentUri != null && !contentUri.isEmpty()) {
+                            try (InputStream in = cr.openInputStream(Uri.parse(contentUri))) {
+                                if (in == null) throw new IllegalStateException("InputStream null.");
+                                byte[] buf = new byte[32768];
+                                int n;
+                                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                            }
+                        }
+                    }
+                    savedUri = dst.toString();
+                } else {
+                    File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Nexora Cloud");
+                    dir.mkdirs();
+                    File outFile = new File(dir, safeName);
+                    try (FileOutputStream out = new FileOutputStream(outFile)) {
+                        if (bytes != null) out.write(bytes);
+                    }
+                    savedUri = Uri.fromFile(outFile).toString();
+                }
+                JSObject res = new JSObject();
+                res.put("uri", savedUri);
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject(e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void authenticateBiometric(PluginCall call) {
+        String title = call.getString("title", "Buka Folder Aman");
+        String subtitle = call.getString("subtitle", "Verifikasi sidik jari atau biometrik perangkat");
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            JSObject res = new JSObject();
+            res.put("authenticated", false);
+            res.put("unsupported", true);
+            call.resolve(res);
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            try {
+                BiometricPrompt prompt = new BiometricPrompt.Builder(getActivity())
+                        .setTitle(title)
+                        .setSubtitle(subtitle)
+                        .setNegativeButton("Gunakan PIN", getActivity().getMainExecutor(), (dialog, which) -> {
+                            JSObject res = new JSObject();
+                            res.put("authenticated", false);
+                            res.put("fallbackPin", true);
+                            call.resolve(res);
+                        })
+                        .build();
+                prompt.authenticate(new CancellationSignal(), getActivity().getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                        JSObject res = new JSObject();
+                        res.put("authenticated", true);
+                        call.resolve(res);
+                    }
+
+                    @Override
+                    public void onAuthenticationError(int errorCode, CharSequence errString) {
+                        JSObject res = new JSObject();
+                        res.put("authenticated", false);
+                        res.put("error", errString != null ? errString.toString() : "Biometrik dibatalkan");
+                        call.resolve(res);
+                    }
+                });
+            } catch (Throwable t) {
+                JSObject res = new JSObject();
+                res.put("authenticated", false);
+                res.put("unsupported", true);
+                call.resolve(res);
+            }
+        });
+    }
+}

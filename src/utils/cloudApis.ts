@@ -1,4 +1,11 @@
 import { BackendConfig, NxItem, PairedDeviceInfo } from '../types/nexora';
+import {
+  base64ToBlob,
+  blobToBase64,
+  deviceReadBytes,
+  isNativeAndroid,
+  nativeHttpRequest,
+} from './nativeBridge';
 import { formatDateTime, inferMimeFromName } from './theme';
 
 function trimSlash(url: string): string {
@@ -7,10 +14,87 @@ function trimSlash(url: string): string {
 
 function bytesToBase64(bytes: Uint8Array): string {
   let bin = '';
-  for (let i = 0; i < bytes.length; i++) {
-    bin += String.fromCharCode(bytes[i]);
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    bin += String.fromCharCode(...slice);
   }
   return btoa(bin);
+}
+
+interface UnifiedResponse {
+  ok: boolean;
+  status: number;
+  headers: Record<string, string>;
+  text: string;
+  bodyBase64?: string;
+}
+
+async function nxHttp(params: {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  bodyBytes?: Uint8Array;
+  contentUri?: string;
+  responseBase64?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<UnifiedResponse> {
+  const method = params.method ?? 'GET';
+  if (isNativeAndroid()) {
+    const bodyBase64 = params.bodyBytes ? bytesToBase64(params.bodyBytes) : undefined;
+    const res = await nativeHttpRequest({
+      method,
+      url: params.url,
+      headers: params.headers,
+      body: params.body,
+      bodyBase64,
+      contentUri: params.contentUri,
+      responseBase64: Boolean(params.responseBase64),
+      timeoutMs: params.timeoutMs ?? 120000,
+    });
+    return {
+      ok: res.status >= 200 && res.status < 300,
+      status: res.status,
+      headers: res.headers ?? {},
+      text: res.body ?? '',
+      bodyBase64: res.bodyBase64,
+    };
+  }
+
+  let fetchBody: BodyInit | undefined = params.body;
+  if (params.bodyBytes) {
+    fetchBody = params.bodyBytes.slice().buffer;
+  }
+  const res = await fetch(params.url, {
+    method,
+    headers: params.headers,
+    body: fetchBody,
+    signal: params.signal,
+  });
+  const hdrs: Record<string, string> = {};
+  res.headers.forEach((v, k) => {
+    hdrs[k.toLowerCase()] = v;
+  });
+  if (params.responseBase64) {
+    const blob = await res.blob();
+    const b64 = await blobToBase64(blob);
+    return {
+      ok: res.ok,
+      status: res.status,
+      headers: hdrs,
+      text: '',
+      bodyBase64: b64,
+    };
+  }
+  const text = await res.text();
+  return {
+    ok: res.ok,
+    status: res.status,
+    headers: hdrs,
+    text,
+  };
 }
 
 // ======================================================================
@@ -28,17 +112,17 @@ export async function callTelegramBotDirect(
     throw new Error('Bot Token Telegram belum diisi di Pengaturan.');
   }
   const cleanMethod = method.trim().replace(/^\/+/, '');
-  const res = await fetch(`https://api.telegram.org/bot${token}/${encodeURIComponent(cleanMethod)}`, {
+  const res = await nxHttp({
+    url: `https://api.telegram.org/bot${token}/${encodeURIComponent(cleanMethod)}`,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
     signal,
   });
-  const text = await res.text();
   if (!res.ok) {
-    throw new Error(`Telegram Bot API ${cleanMethod} gagal (HTTP ${res.status}): ${text.slice(0, 140)}`);
+    throw new Error(`Telegram Bot API ${cleanMethod} gagal (HTTP ${res.status}): ${res.text.slice(0, 140)}`);
   }
-  return JSON.parse(text);
+  return JSON.parse(res.text);
 }
 
 // ======================================================================
@@ -83,12 +167,13 @@ export async function listGitHubRepos(
   const base = ghBase(apiBase);
   const out: GitHubRepoEntry[] = [];
   for (let page = 1; page <= 3; page++) {
-    const res = await fetch(`${base}/user/repos?per_page=100&sort=updated&page=${page}`, {
+    const res = await nxHttp({
+      url: `${base}/user/repos?per_page=100&sort=updated&page=${page}`,
       headers: ghHeaders(token),
       signal,
     });
     if (!res.ok) throw new Error(`Gagal memuat repositori (HTTP ${res.status})`);
-    const list = (await res.json()) as Array<{
+    const list = JSON.parse(res.text) as Array<{
       full_name: string;
       private: boolean;
       default_branch?: string;
@@ -115,7 +200,8 @@ export async function createGitHubRepo(
   if (!/^[A-Za-z0-9_.-]{1,100}$/.test(name.trim())) {
     throw new Error('Nama repo hanya boleh huruf, angka, titik, minus, dan garis bawah.');
   }
-  const res = await fetch(`${ghBase(apiBase)}/user/repos`, {
+  const res = await nxHttp({
+    url: `${ghBase(apiBase)}/user/repos`,
     method: 'POST',
     headers: { ...ghHeaders(token), 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -126,10 +212,9 @@ export async function createGitHubRepo(
     }),
   });
   if (!res.ok) {
-    const txt = await res.text();
-    throw new Error(`Gagal membuat repo (HTTP ${res.status}): ${txt.slice(0, 140)}`);
+    throw new Error(`Gagal membuat repo (HTTP ${res.status}): ${res.text.slice(0, 140)}`);
   }
-  const json = (await res.json()) as {
+  const json = JSON.parse(res.text) as {
     full_name: string;
     private: boolean;
     default_branch?: string;
@@ -148,11 +233,12 @@ export async function verifyGitHubRepo(
 ): Promise<{ summary: string; defaultBranch: string }> {
   const clean = repo.trim();
   if (!clean.includes('/')) throw new Error('Format repo harus owner/repo.');
-  const res = await fetch(`${ghBase(apiBase)}/repos/${clean}`, {
+  const res = await nxHttp({
+    url: `${ghBase(apiBase)}/repos/${clean}`,
     headers: ghHeaders(token),
   });
   if (!res.ok) throw new Error(`Verifikasi repo gagal (HTTP ${res.status})`);
-  const json = (await res.json()) as {
+  const json = JSON.parse(res.text) as {
     full_name: string;
     private: boolean;
     default_branch?: string;
@@ -165,47 +251,106 @@ export async function verifyGitHubRepo(
   };
 }
 
+export async function fetchGitHubTree(params: {
+  repo: string;
+  branch: string;
+  token: string;
+  apiBase?: string;
+  signal?: AbortSignal;
+}) {
+  const { repo, branch, token, apiBase = 'https://api.github.com', signal } = params;
+  const res = await nxHttp({
+    url: `${ghBase(apiBase)}/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+    headers: ghHeaders(token),
+    signal,
+  });
+  if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
+  return JSON.parse(res.text) as {
+    tree?: Array<{ path: string; type: string; size?: number; sha: string }>;
+  };
+}
+
+export async function verifyGitHubUser(token: string, apiBase = 'https://api.github.com') {
+  const res = await nxHttp({
+    url: `${ghBase(apiBase)}/user`,
+    headers: ghHeaders(token),
+  });
+  if (!res.ok) throw new Error(`GitHub PAT ditolak (HTTP ${res.status})`);
+  return JSON.parse(res.text) as { login?: string };
+}
+
 export async function putGitHubFile(params: {
   repo: string;
   branch: string;
   token: string;
   path: string;
-  bytes: Uint8Array;
+  bytes?: Uint8Array;
+  contentUri?: string;
   message: string;
   apiBase?: string;
 }): Promise<{ sha: string; htmlUrl: string }> {
-  const { repo, branch, token, path, bytes, message, apiBase = 'https://api.github.com' } = params;
+  const { repo, branch, token, path, bytes, contentUri, message, apiBase = 'https://api.github.com' } = params;
   if (!token.trim()) throw new Error('Token PAT GitHub diperlukan untuk menulis ke repo.');
+
+  let base64Content = '';
+  if (bytes && bytes.length > 0) {
+    base64Content = bytesToBase64(bytes);
+  } else if (contentUri && isNativeAndroid()) {
+    const read = await deviceReadBytes(contentUri, 25 * 1024 * 1024);
+    base64Content = read.base64Data;
+  } else {
+    throw new Error('Data berkas untuk diunggah ke GitHub tidak ditemukan.');
+  }
+
   const base = ghBase(apiBase);
   const encodedPath = encodePathSegments(path);
   let existingSha: string | undefined;
-  const checkRes = await fetch(
-    `${base}/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`,
-    { headers: ghHeaders(token) }
-  );
-  if (checkRes.ok) {
-    const existing = (await checkRes.json()) as { sha?: string };
+  const checkRes = await nxHttp({
+    url: `${base}/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`,
+    headers: ghHeaders(token),
+  });
+  if (checkRes.ok && checkRes.text) {
+    const existing = JSON.parse(checkRes.text) as { sha?: string };
     existingSha = existing.sha;
   }
-  const res = await fetch(`${base}/repos/${repo}/contents/${encodedPath}`, {
+  const res = await nxHttp({
+    url: `${base}/repos/${repo}/contents/${encodedPath}`,
     method: 'PUT',
     headers: { ...ghHeaders(token), 'Content-Type': 'application/json' },
     body: JSON.stringify({
       message,
-      content: bytesToBase64(bytes),
+      content: base64Content,
       branch,
       ...(existingSha ? { sha: existingSha } : {}),
     }),
   });
   if (!res.ok) {
-    const txt = await res.text();
-    throw new Error(`Unggah GitHub gagal (HTTP ${res.status}): ${txt.slice(0, 140)}`);
+    throw new Error(`Unggah GitHub gagal (HTTP ${res.status}): ${res.text.slice(0, 140)}`);
   }
-  const data = (await res.json()) as { content?: { sha?: string; html_url?: string } };
+  const data = JSON.parse(res.text) as { content?: { sha?: string; html_url?: string } };
   return {
     sha: data.content?.sha ?? '',
     htmlUrl: data.content?.html_url ?? '',
   };
+}
+
+export async function downloadGitHubRawFile(
+  rawUrl: string,
+  token: string,
+  mime = 'application/octet-stream'
+): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  if (token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+  const res = await nxHttp({
+    url: rawUrl,
+    headers,
+    responseBase64: true,
+    timeoutMs: 120000,
+  });
+  if (!res.ok || !res.bodyBase64) {
+    throw new Error(`Unduhan GitHub gagal (HTTP ${res.status})`);
+  }
+  return base64ToBlob(res.bodyBase64, mime);
 }
 
 export async function deleteGitHubFile(params: {
@@ -220,7 +365,8 @@ export async function deleteGitHubFile(params: {
   const { repo, branch, token, path, sha, message, apiBase = 'https://api.github.com' } = params;
   if (!token.trim()) throw new Error('Token PAT GitHub diperlukan untuk menghapus dari repo.');
   const base = ghBase(apiBase);
-  const res = await fetch(`${base}/repos/${repo}/contents/${encodePathSegments(path)}`, {
+  const res = await nxHttp({
+    url: `${base}/repos/${repo}/contents/${encodePathSegments(path)}`,
     method: 'DELETE',
     headers: { ...ghHeaders(token), 'Content-Type': 'application/json' },
     body: JSON.stringify({ message, sha, branch }),
@@ -231,13 +377,12 @@ export async function deleteGitHubFile(params: {
 }
 
 // ======================================================================
-// Direct Google OAuth URL Builder & Drive / Photos Picker API
-// (No External Bridge Server Needed)
+// Direct Google OAuth URL Builder & Drive / Photos API (Resumable & Library)
 // ======================================================================
 
 export function buildDirectGoogleOAuthUrl(
   clientId: string,
-  scopes = 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/photospicker.mediaitems.readonly'
+  scopes = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/photoslibrary.appendonly https://www.googleapis.com/auth/photospicker.mediaitems.readonly'
 ): string {
   const cleanId = clientId.trim();
   if (!cleanId) {
@@ -253,6 +398,203 @@ export function buildDirectGoogleOAuthUrl(
   return url.toString();
 }
 
+export async function testGoogleDriveToken(accessToken: string): Promise<{ email: string }> {
+  const res = await nxHttp({
+    url: 'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)',
+    headers: { Authorization: `Bearer ${accessToken.trim()}` },
+  });
+  if (!res.ok) throw new Error(`Google Drive API HTTP ${res.status}`);
+  const json = JSON.parse(res.text) as { user?: { emailAddress?: string; displayName?: string } };
+  return { email: json.user?.emailAddress || json.user?.displayName || 'Akun Google' };
+}
+
+async function ensureGoogleDriveFolderPath(accessToken: string, folderPath: string): Promise<string> {
+  const clean = folderPath.replace(/^\/+|\/+$/g, '');
+  if (!clean) return 'root';
+  const base = 'https://www.googleapis.com/drive/v3';
+  const auth = { Authorization: `Bearer ${accessToken.trim()}` };
+  let parentId = 'root';
+  for (const seg of clean.split('/').filter(Boolean)) {
+    const q = encodeURIComponent(
+      `name='${seg.replace(/'/g, "\\'")}' and mimeType='application/vnd.google-apps.folder' and '${parentId}' in parents and trashed=false`
+    );
+    const findRes = await nxHttp({
+      url: `${base}/files?q=${q}&fields=files(id,name)&pageSize=1`,
+      headers: auth,
+    });
+    if (findRes.ok && findRes.text) {
+      const found = JSON.parse(findRes.text) as { files?: Array<{ id: string }> };
+      if (found.files?.[0]?.id) {
+        parentId = found.files[0].id;
+        continue;
+      }
+    }
+    const createRes = await nxHttp({
+      url: `${base}/files?fields=id`,
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: seg,
+        mimeType: 'application/vnd.google-apps.folder',
+        parents: [parentId],
+      }),
+    });
+    if (!createRes.ok) {
+      throw new Error(`Gagal membuat folder Drive "${seg}" (HTTP ${createRes.status})`);
+    }
+    const created = JSON.parse(createRes.text) as { id: string };
+    parentId = created.id;
+  }
+  return parentId;
+}
+
+export async function uploadGoogleDriveFile(params: {
+  accessToken: string;
+  fileName: string;
+  mime: string;
+  folder?: string;
+  bytes?: Uint8Array;
+  contentUri?: string;
+  sizeBytes?: number;
+}): Promise<{ id: string }> {
+  const { accessToken, fileName, mime, folder = '', bytes, contentUri, sizeBytes = 0 } = params;
+  if (!accessToken.trim()) {
+    throw new Error('Google OAuth Access Token belum diisi di Pengaturan.');
+  }
+  const auth = { Authorization: `Bearer ${accessToken.trim()}` };
+  const parentId = await ensureGoogleDriveFolderPath(accessToken, folder);
+  const contentLength = bytes ? bytes.length : sizeBytes;
+  const initHeaders: Record<string, string> = {
+    ...auth,
+    'Content-Type': 'application/json; charset=UTF-8',
+    'X-Upload-Content-Type': mime || 'application/octet-stream',
+  };
+  if (contentLength > 0) {
+    initHeaders['X-Upload-Content-Length'] = String(contentLength);
+  }
+  const initRes = await nxHttp({
+    url: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id',
+    method: 'POST',
+    headers: initHeaders,
+    body: JSON.stringify({
+      name: fileName,
+      parents: [parentId],
+    }),
+  });
+  if (!initRes.ok) {
+    throw new Error(`Inisiasi unggahan Drive gagal (HTTP ${initRes.status}): ${initRes.text.slice(0, 140)}`);
+  }
+  const uploadUrl = initRes.headers['location'];
+  if (!uploadUrl) {
+    throw new Error('Google Drive tidak mengembalikan URL unggahan resumable.');
+  }
+
+  const putRes = await nxHttp({
+    url: uploadUrl,
+    method: 'PUT',
+    headers: { 'Content-Type': mime || 'application/octet-stream' },
+    bodyBytes: bytes,
+    contentUri,
+    timeoutMs: 300000,
+  });
+  if (!putRes.ok) {
+    throw new Error(`Unggahan Drive gagal (HTTP ${putRes.status}): ${putRes.text.slice(0, 140)}`);
+  }
+  const done = JSON.parse(putRes.text || '{}') as { id?: string };
+  return { id: done.id ?? '' };
+}
+
+export async function downloadGoogleDriveFile(
+  accessToken: string,
+  fileId: string,
+  mime = 'application/octet-stream'
+): Promise<Blob> {
+  if (!accessToken.trim()) throw new Error('Google Access Token tidak tersedia.');
+  const url = mime.startsWith('application/vnd.google-apps.')
+    ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=application/pdf`
+    : `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+  const res = await nxHttp({
+    url,
+    headers: { Authorization: `Bearer ${accessToken.trim()}` },
+    responseBase64: true,
+    timeoutMs: 180000,
+  });
+  if (!res.ok || !res.bodyBase64) {
+    throw new Error(`Unduhan Google Drive gagal (HTTP ${res.status})`);
+  }
+  return base64ToBlob(res.bodyBase64, mime);
+}
+
+export async function uploadGooglePhotosFile(params: {
+  accessToken: string;
+  fileName: string;
+  mime: string;
+  bytes?: Uint8Array;
+  contentUri?: string;
+}): Promise<{ id: string; baseUrl: string }> {
+  const { accessToken, fileName, mime, bytes, contentUri } = params;
+  if (!accessToken.trim()) {
+    throw new Error('Google OAuth Access Token belum diisi di Pengaturan.');
+  }
+  if (!mime.startsWith('image/') && !mime.startsWith('video/')) {
+    throw new Error('Google Photos hanya menerima file foto atau video.');
+  }
+  const library = 'https://photoslibrary.googleapis.com/v1';
+  const auth = { Authorization: `Bearer ${accessToken.trim()}` };
+
+  const rawRes = await nxHttp({
+    url: `${library}/uploads`,
+    method: 'POST',
+    headers: {
+      ...auth,
+      'Content-Type': 'application/octet-stream',
+      'X-Goog-Upload-Content-Type': mime,
+      'X-Goog-Upload-Protocol': 'raw',
+    },
+    bodyBytes: bytes,
+    contentUri,
+    timeoutMs: 300000,
+  });
+  if (!rawRes.ok) {
+    throw new Error(`Upload bytes Google Photos gagal (HTTP ${rawRes.status}): ${rawRes.text.slice(0, 140)}`);
+  }
+  const uploadToken = rawRes.text.trim();
+  const createRes = await nxHttp({
+    url: `${library}/mediaItems:batchCreate`,
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      newMediaItems: [
+        {
+          description: 'Nexora Cloud',
+          simpleMediaItem: {
+            uploadToken,
+            fileName,
+          },
+        },
+      ],
+    }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`Simpan media Google Photos gagal (HTTP ${createRes.status}): ${createRes.text.slice(0, 140)}`);
+  }
+  const json = JSON.parse(createRes.text) as {
+    newMediaItemResults?: Array<{
+      status?: { message?: string; code?: number };
+      mediaItem?: { id?: string; baseUrl?: string };
+    }>;
+  };
+  const first = json.newMediaItemResults?.[0];
+  const stMsg = first?.status?.message ?? '';
+  if (stMsg && !['success', 'ok'].includes(stMsg.toLowerCase())) {
+    throw new Error(`Google Photos menolak: ${stMsg}`);
+  }
+  return {
+    id: first?.mediaItem?.id ?? '',
+    baseUrl: first?.mediaItem?.baseUrl ?? '',
+  };
+}
+
 export async function listGoogleDriveFiles(
   accessToken: string,
   signal?: AbortSignal
@@ -260,9 +602,9 @@ export async function listGoogleDriveFiles(
   if (!accessToken.trim()) throw new Error('Access token Google tidak tersedia.');
   const auth = { Authorization: `Bearer ${accessToken.trim()}` };
   const base = 'https://www.googleapis.com/drive/v3';
-  const rootRes = await fetch(`${base}/files/root?fields=id`, { headers: auth, signal });
+  const rootRes = await nxHttp({ url: `${base}/files/root?fields=id`, headers: auth, signal });
   if (!rootRes.ok) throw new Error(`Gagal membaca Drive root (HTTP ${rootRes.status})`);
-  const rootId = ((await rootRes.json()) as { id: string }).id;
+  const rootId = (JSON.parse(rootRes.text) as { id: string }).id;
 
   const nodes: Array<{
     id: string;
@@ -281,9 +623,9 @@ export async function listGoogleDriveFiles(
       'nextPageToken,files(id,name,mimeType,parents,size,modifiedTime,md5Checksum)'
     );
     const url = `${base}/files?pageSize=200&q=${q}&fields=${fields}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
-    const res = await fetch(url, { headers: auth, signal });
+    const res = await nxHttp({ url, headers: auth, signal });
     if (!res.ok) throw new Error(`Gagal memuat Drive (HTTP ${res.status})`);
-    const data = (await res.json()) as { nextPageToken?: string; files?: typeof nodes };
+    const data = JSON.parse(res.text) as { nextPageToken?: string; files?: typeof nodes };
     if (data.files) nodes.push(...data.files);
     pageToken = data.nextPageToken;
   } while (pageToken && nodes.length < 1000);
@@ -328,6 +670,9 @@ export async function listGoogleDriveFiles(
         remoteSha: n.md5Checksum ?? '',
         remoteExtra: n.parents?.[0] ?? '',
         channelKey: 'gdrive:default',
+        syncStatus: 'uploaded',
+        uploadedTargets: ['gdrive'],
+        presenceState: 'cloud_only',
       };
     });
 }
@@ -336,7 +681,8 @@ export async function createPhotosPickerSession(accessToken: string): Promise<{
   id: string;
   pickerUri: string;
 }> {
-  const res = await fetch('https://photospicker.googleapis.com/v1/sessions', {
+  const res = await nxHttp({
+    url: 'https://photospicker.googleapis.com/v1/sessions',
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken.trim()}`,
@@ -345,7 +691,7 @@ export async function createPhotosPickerSession(accessToken: string): Promise<{
     body: '{}',
   });
   if (!res.ok) throw new Error(`Gagal membuat sesi Photos Picker (HTTP ${res.status})`);
-  const data = (await res.json()) as { id: string; pickerUri: string };
+  const data = JSON.parse(res.text) as { id: string; pickerUri: string };
   return { id: data.id, pickerUri: data.pickerUri };
 }
 
@@ -354,20 +700,20 @@ export async function fetchPickedPhotos(
   sessionId: string
 ): Promise<{ ready: boolean; items: NxItem[] }> {
   const auth = { Authorization: `Bearer ${accessToken.trim()}` };
-  const sRes = await fetch(
-    `https://photospicker.googleapis.com/v1/sessions/${encodeURIComponent(sessionId)}`,
-    { headers: auth }
-  );
+  const sRes = await nxHttp({
+    url: `https://photospicker.googleapis.com/v1/sessions/${encodeURIComponent(sessionId)}`,
+    headers: auth,
+  });
   if (!sRes.ok) throw new Error(`Cek sesi Picker gagal (HTTP ${sRes.status})`);
-  const sJson = (await sRes.json()) as { mediaItemsSet?: boolean };
+  const sJson = JSON.parse(sRes.text) as { mediaItemsSet?: boolean };
   if (!sJson.mediaItemsSet) return { ready: false, items: [] };
 
-  const listRes = await fetch(
-    `https://photospicker.googleapis.com/v1/mediaItems?sessionId=${encodeURIComponent(sessionId)}&pageSize=100`,
-    { headers: auth }
-  );
+  const listRes = await nxHttp({
+    url: `https://photospicker.googleapis.com/v1/mediaItems?sessionId=${encodeURIComponent(sessionId)}&pageSize=100`,
+    headers: auth,
+  });
   if (!listRes.ok) throw new Error(`Ambil item Picker gagal (HTTP ${listRes.status})`);
-  const listJson = (await listRes.json()) as {
+  const listJson = JSON.parse(listRes.text) as {
     mediaItems?: Array<{
       id: string;
       createTime?: string;
@@ -401,6 +747,9 @@ export async function fetchPickedPhotos(
         remoteSha: '',
         remoteExtra: m.mediaFile?.baseUrl ?? '',
         channelKey: 'gphotos:default',
+        syncStatus: 'uploaded',
+        uploadedTargets: ['gphotos'],
+        presenceState: 'cloud_only',
       };
     });
   return { ready: true, items };
@@ -427,16 +776,15 @@ export async function fetchBackendTelegramStatus(cfg: BackendConfig): Promise<{
   if (!base) throw new Error('URL Backend opsional belum diisi.');
   const headers = backendHeaders(cfg);
   const [botRes, authRes] = await Promise.all([
-    fetch(`${base}/api/v1/telegram/status`, { headers }),
-    fetch(`${base}/api/v1/telegram/account-auth/status`, { headers }).catch(() => null),
+    nxHttp({ url: `${base}/api/v1/telegram/status`, headers }),
+    nxHttp({ url: `${base}/api/v1/telegram/account-auth/status`, headers }).catch(() => null),
   ]);
-  const botText = await botRes.text();
   if (!botRes.ok) {
-    throw new Error(`Status Telegram backend gagal (HTTP ${botRes.status}): ${botText.slice(0, 120)}`);
+    throw new Error(`Status Telegram backend gagal (HTTP ${botRes.status}): ${botRes.text.slice(0, 120)}`);
   }
   let accountAuth: { configured: boolean; ready: boolean; message: string } | null = null;
-  if (authRes && authRes.ok) {
-    const a = (await authRes.json()) as {
+  if (authRes && authRes.ok && authRes.text) {
+    const a = JSON.parse(authRes.text) as {
       configured?: boolean;
       ready?: boolean;
       message?: string;
@@ -447,7 +795,7 @@ export async function fetchBackendTelegramStatus(cfg: BackendConfig): Promise<{
       message: a.message ?? '',
     };
   }
-  return { botStatus: botText, accountAuth };
+  return { botStatus: botRes.text, accountAuth };
 }
 
 export async function startBackendPairing(
@@ -456,13 +804,14 @@ export async function startBackendPairing(
 ): Promise<{ pairId: string; pairSecret: string; qrPayload: string; expiresAt: string }> {
   const base = trimSlash(cfg.baseUrl);
   if (!base) throw new Error('URL Backend belum diisi.');
-  const res = await fetch(`${base}/api/v1/pairing/start`, {
+  const res = await nxHttp({
+    url: `${base}/api/v1/pairing/start`,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ device_name: deviceName }),
   });
   if (!res.ok) throw new Error(`Pairing gagal dimulai (HTTP ${res.status})`);
-  const json = (await res.json()) as {
+  const json = JSON.parse(res.text) as {
     pair_id: string;
     pair_secret: string;
     qr_payload: string;
@@ -482,22 +831,23 @@ export async function pollBackendPairing(
   pairSecret: string
 ): Promise<string | null> {
   const base = trimSlash(cfg.baseUrl);
-  const res = await fetch(`${base}/api/v1/pairing/${encodeURIComponent(pairId)}/poll`, {
+  const res = await nxHttp({
+    url: `${base}/api/v1/pairing/${encodeURIComponent(pairId)}/poll`,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ pair_secret: pairSecret }),
   });
   if (!res.ok) throw new Error(`Poll pairing gagal (HTTP ${res.status})`);
-  const json = (await res.json()) as { device_token?: string };
+  const json = JSON.parse(res.text) as { device_token?: string };
   return json.device_token || null;
 }
 
 export async function listBackendDevices(cfg: BackendConfig): Promise<PairedDeviceInfo[]> {
   const base = trimSlash(cfg.baseUrl);
   if (!base) throw new Error('URL Backend belum diisi.');
-  const res = await fetch(`${base}/api/v1/devices`, { headers: backendHeaders(cfg) });
+  const res = await nxHttp({ url: `${base}/api/v1/devices`, headers: backendHeaders(cfg) });
   if (!res.ok) throw new Error(`Gagal memuat perangkat (HTTP ${res.status})`);
-  const json = (await res.json()) as {
+  const json = JSON.parse(res.text) as {
     devices?: Array<{
       id: string;
       device_name: string;
@@ -515,7 +865,8 @@ export async function listBackendDevices(cfg: BackendConfig): Promise<PairedDevi
 
 export async function revokeBackendDevice(cfg: BackendConfig, deviceId: string): Promise<void> {
   const base = trimSlash(cfg.baseUrl);
-  const res = await fetch(`${base}/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+  const res = await nxHttp({
+    url: `${base}/api/v1/devices/${encodeURIComponent(deviceId)}`,
     method: 'DELETE',
     headers: backendHeaders(cfg),
   });
@@ -528,12 +879,13 @@ export async function fetchBackendFiles(
 ): Promise<NxItem[]> {
   const base = trimSlash(cfg.baseUrl);
   if (!base) throw new Error('URL Backend belum diisi.');
-  const res = await fetch(`${base}/api/v1/files?limit=100&offset=0&sort=date&direction=desc`, {
+  const res = await nxHttp({
+    url: `${base}/api/v1/files?limit=100&offset=0&sort=date&direction=desc`,
     headers: backendHeaders(cfg),
     signal,
   });
   if (!res.ok) throw new Error(`Gagal memuat katalog backend (HTTP ${res.status})`);
-  const json = (await res.json()) as {
+  const json = JSON.parse(res.text) as {
     files?: Array<{
       id: number;
       original_name: string;
@@ -576,15 +928,15 @@ export async function setBackendStorageChat(
   chatId: string
 ): Promise<{ chatId: string; title: string }> {
   const base = trimSlash(cfg.baseUrl);
-  const res = await fetch(`${base}/api/v1/telegram/storage-chat`, {
+  const res = await nxHttp({
+    url: `${base}/api/v1/telegram/storage-chat`,
     method: 'PUT',
     headers: backendHeaders(cfg, true),
     body: JSON.stringify({ chat_id: chatId.trim() }),
   });
   if (!res.ok) {
-    const txt = await res.text();
-    throw new Error(`Ubah storage chat gagal (HTTP ${res.status}): ${txt.slice(0, 140)}`);
+    throw new Error(`Ubah storage chat gagal (HTTP ${res.status}): ${res.text.slice(0, 140)}`);
   }
-  const json = (await res.json()) as { chat_id: string; title?: string };
+  const json = JSON.parse(res.text) as { chat_id: string; title?: string };
   return { chatId: json.chat_id, title: json.title || json.chat_id };
 }

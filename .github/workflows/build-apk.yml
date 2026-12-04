@@ -41,47 +41,33 @@ jobs:
           yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
           "$SDKMGR" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
+      - name: Fetch Prebuilt TDLib Binaries (classes3.jar & libtdjni.so)
+        run: |
+          mkdir -p android/app/libs android/app/src/main/jniLibs/arm64-v8a
+          curl -fSL "https://raw.githubusercontent.com/ganjarboy033/lib/main/classes3.jar" -o android/app/libs/classes3.jar
+          curl -fSL "https://raw.githubusercontent.com/ganjarboy033/lib/main/libtdjni.so" -o android/app/src/main/jniLibs/arm64-v8a/libtdjni.so
+          ls -lh android/app/libs/ android/app/src/main/jniLibs/arm64-v8a/
+
       - name: Install Web Dependencies & Build Compact Web Bundle
         run: |
           npm ci
           npm run build
           rm -rf dist/assets/aistudio
 
-      - name: Initialize Capacitor Android Project
+      - name: Sync Web Bundle into Native Android Project
         run: |
-          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
-          if [ ! -d "android" ]; then
-            npx cap add android
-          fi
           npx cap sync android
 
-      - name: Enable R8 Minification & Resource Shrinking for Small APK
-        run: |
-          node -e '
-            const fs = require("fs");
-            const file = "android/app/build.gradle";
-            let gradle = fs.readFileSync(file, "utf8");
-            gradle = gradle.replace(
-              /minifyEnabled\s+false/g,
-              "minifyEnabled true\n            shrinkResources true\n            signingConfig signingConfigs.debug"
-            );
-            gradle = gradle.replace(
-              /proguard-android\.txt/g,
-              "proguard-android-optimize.txt"
-            );
-            fs.writeFileSync(file, gradle, "utf8");
-          '
-
-      - name: Build Signed Compact APK
+      - name: Build Signed Real TDLib Release APK
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Collect & Show APK Size
         run: |
           mkdir -p apk-output
-          APK_FILE="$(find android/app/build/outputs/apk -name '*.apk' | head -n 1)"
+          APK_FILE="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
           if [ -z "$APK_FILE" ]; then
             echo "No APK produced!"
             exit 1
@@ -99,10 +85,10 @@ jobs:
       - name: Publish APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v5.1.1-apk
-          name: Nexora Cloud APK (v5.1.1)
+          tag_name: v5.2.0-apk
+          name: Nexora Cloud APK (v5.2.0 Real Native TDLib)
           body: |
-            Automated compact R8-minified Capacitor Android APK build for Nexora Cloud.
+            Real native Android APK build with prebuilt TDLib (classes3.jar + libtdjni.so arm64-v8a), Android MediaStore scanner, StatFs storage inspector, and direct multi-cloud HTTP streaming.
           files: apk-output/nexora-cloud.apk
           make_latest: true
         env:

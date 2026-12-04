@@ -2,7 +2,6 @@
 build/
 app/build/
 dist/
-android/
 apk-output/
 .aistudio/
 local.properties
@@ -13,3 +12,11 @@ node_modules/
 *.keystore
 tsconfig.tsbuildinfo
 public/assets/aistudio/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/libs/*.jar
+android/app/libs/*.aar
+android/app/src/main/jniLibs/
+android/app/src/main/assets/public/
+android/capacitor-cordova-android-plugins/build/

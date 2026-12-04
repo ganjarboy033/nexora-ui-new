@@ -13,8 +13,10 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
+  Smartphone,
   Trash2,
   UploadCloud,
   X,
@@ -678,8 +680,10 @@ export const ActivityPage: React.FC = () => {
 
 // 6. STORAGE & ANALYTICS PAGE
 export const StoragePage: React.FC = () => {
-  const { items, bytesBySource } = useNexora();
+  const { items, bytesBySource, nativeAndroid, deviceStorageStats, refreshDeviceStorageStats } =
+    useNexora();
   const [quota, setQuota] = useState<{ usage?: number; quota?: number } | null>(null);
+  const [refreshingHw, setRefreshingHw] = useState(false);
 
   React.useEffect(() => {
     if (navigator.storage?.estimate) {
@@ -688,7 +692,10 @@ export const StoragePage: React.FC = () => {
         .then((est) => setQuota({ usage: est.usage, quota: est.quota }))
         .catch(() => undefined);
     }
-  }, []);
+    if (nativeAndroid) {
+      void refreshDeviceStorageStats();
+    }
+  }, [nativeAndroid, refreshDeviceStorageStats]);
 
   const totalBytes = Object.values(bytesBySource).reduce((a, b) => a + b, 0);
 
@@ -760,7 +767,7 @@ export const StoragePage: React.FC = () => {
           </div>
         </div>
         <div className="p-4 rounded-xl border border-[var(--nx-border)] bg-[var(--nx-surface)]">
-          <div className="text-xs text-[var(--nx-muted)]">Kuota Cache Browser</div>
+          <div className="text-xs text-[var(--nx-muted)]">Kuota Cache Aplikasi</div>
           <div className="text-xl font-bold text-[var(--nx-text)] tabular-nums mt-1">
             {quota?.usage !== undefined ? formatBytes(quota.usage) : '—'}
           </div>
@@ -769,6 +776,54 @@ export const StoragePage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Physical Android Storage Inspector (LocalStorageInspector.kt) */}
+      {nativeAndroid && deviceStorageStats && (
+        <section className="nx-expressive-card p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-[var(--nx-text)]">
+              <Smartphone className="w-4 h-4 text-[var(--nx-primary)]" /> Penyimpanan Fisik Perangkat Android
+            </div>
+            <button
+              type="button"
+              disabled={refreshingHw}
+              onClick={async () => {
+                setRefreshingHw(true);
+                await refreshDeviceStorageStats();
+                setRefreshingHw(false);
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--nx-border)] text-[11px] font-semibold hover:bg-[var(--nx-surface-variant)]"
+            >
+              <RefreshCw className={`w-3 h-3 ${refreshingHw ? 'animate-spin' : ''}`} /> Segarkan
+            </button>
+          </div>
+          <div className="space-y-2.5">
+            {deviceStorageStats.volumes.map((vol) => {
+              const total = vol.totalBytes ?? 0;
+              const used = vol.usedBytes ?? 0;
+              const avail = vol.availableBytes ?? 0;
+              const pct = total > 0 ? Math.round((used / total) * 100) : 0;
+              return (
+                <div key={vol.id || vol.label} className="space-y-1">
+                  <div className="flex flex-wrap justify-between text-xs tabular-nums gap-2">
+                    <span className="font-semibold text-[var(--nx-text)]">
+                      {vol.label} {vol.kind !== 'Internal' ? `(${vol.kind})` : ''}
+                    </span>
+                    <span className="text-[var(--nx-muted)]">
+                      {total > 0
+                        ? `Terpakai ${formatBytes(used)} / ${formatBytes(total)} · Sisa ${formatBytes(avail)} (${pct}%)`
+                        : 'Terdeteksi'}
+                    </span>
+                  </div>
+                  <div className="h-2 rounded-full bg-[var(--nx-surface-variant)] overflow-hidden">
+                    <div className="h-full bg-[var(--nx-primary)]" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Per Source Breakdown */}
       <section className="p-4 rounded-xl border border-[var(--nx-border)] bg-[var(--nx-surface)] space-y-3">

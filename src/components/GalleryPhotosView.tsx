@@ -10,6 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
   Rows3,
+  Smartphone,
   Sparkles,
   UploadCloud,
   X,
@@ -280,6 +281,8 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
     isActionBusy,
     runGuarded,
     loading,
+    nativeAndroid,
+    scanDeviceMediaNow,
   } = useNexora();
 
   const [renderLimit, setRenderLimit] = useState(24);
@@ -703,6 +706,20 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
             {batchMode ? 'Tutup Pilih' : 'Pilih'}
           </button>
 
+          {nativeAndroid && (
+            <button
+              type="button"
+              disabled={isActionBusy('scan_device')}
+              onClick={() => void runGuarded('scan_device', () => scanDeviceMediaNow(true))}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--nx-border)] bg-[var(--nx-surface)] text-[11.5px] font-medium text-[var(--nx-text)] hover:bg-[var(--nx-surface-variant)] disabled:opacity-50 whitespace-nowrap"
+            >
+              <Smartphone
+                className={`w-3.5 h-3.5 ${isActionBusy('scan_device') ? 'animate-pulse text-[var(--nx-primary)]' : ''}`}
+              />
+              {isActionBusy('scan_device') ? 'Memindai...' : 'Pindai Galeri HP'}
+            </button>
+          )}
+
           <button
             type="button"
             disabled={isActionBusy('delta_refresh')}
@@ -815,6 +832,17 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
             >
               <UploadCloud className="w-4 h-4" /> Pilih Destinasi Upload
             </button>
+            {nativeAndroid && (
+              <button
+                type="button"
+                disabled={isActionBusy('scan_device')}
+                onClick={() => void runGuarded('scan_device', () => scanDeviceMediaNow(true))}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-[var(--nx-primary)] text-xs font-semibold text-[var(--nx-primary)] hover:bg-[var(--nx-primary-container)]/40 disabled:opacity-50"
+              >
+                <Smartphone className="w-4 h-4" />
+                {isActionBusy('scan_device') ? 'Memindai MediaStore...' : 'Pindai Galeri HP'}
+              </button>
+            )}
             <button
               type="button"
               disabled={isActionBusy('load_sample')}
