@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -25,8 +28,18 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK (Platform 35)
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          SDKMGR="$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          if [ -z "$SDKMGR" ]; then
+            echo "sdkmanager not found in $SDK_DIR"
+            exit 1
+          fi
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          "$SDKMGR" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Install Web Dependencies & Build Compact Web Bundle
         run: |
@@ -48,7 +61,14 @@ jobs:
             const fs = require("fs");
             const file = "android/app/build.gradle";
             let gradle = fs.readFileSync(file, "utf8");
-            gradle = gradle.replace(/minifyEnabled\s+false/g, "minifyEnabled true\n            shrinkResources true\n            signingConfig signingConfigs.debug");
+            gradle = gradle.replace(
+              /minifyEnabled\s+false/g,
+              "minifyEnabled true\n            shrinkResources true\n            signingConfig signingConfigs.debug"
+            );
+            gradle = gradle.replace(
+              /proguard-android\.txt/g,
+              "proguard-android-optimize.txt"
+            );
             fs.writeFileSync(file, gradle, "utf8");
           '
 
@@ -61,12 +81,29 @@ jobs:
       - name: Collect & Show APK Size
         run: |
           mkdir -p apk-output
-          find android/app/build/outputs/apk -name "*.apk" -exec cp {} apk-output/nexora-cloud-release.apk \;
+          APK_FILE="$(find android/app/build/outputs/apk -name '*.apk' | head -n 1)"
+          if [ -z "$APK_FILE" ]; then
+            echo "No APK produced!"
+            exit 1
+          fi
+          cp "$APK_FILE" apk-output/nexora-cloud.apk
           ls -lh apk-output/
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: nexora-cloud-apk
-          path: apk-output/nexora-cloud-release.apk
+          path: apk-output/nexora-cloud.apk
           retention-days: 30
+
+      - name: Publish APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v5.1.1-apk
+          name: Nexora Cloud APK (v5.1.1)
+          body: |
+            Automated compact R8-minified Capacitor Android APK build for Nexora Cloud.
+          files: apk-output/nexora-cloud.apk
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
