@@ -20,17 +20,16 @@ import android.provider.MediaStore;
 import android.util.Base64;
 import android.util.Size;
 
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
-import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import com.getcapacitor.annotation.Permission;
-import com.getcapacitor.annotation.PermissionCallback;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -38,25 +37,27 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-@CapacitorPlugin(
-        name = "NexoraDevice",
-        permissions = {
-                @Permission(strings = {Manifest.permission.READ_MEDIA_IMAGES}, alias = "mediaImages"),
-                @Permission(strings = {Manifest.permission.READ_MEDIA_VIDEO}, alias = "mediaVideo"),
-                @Permission(strings = {Manifest.permission.READ_MEDIA_AUDIO}, alias = "mediaAudio"),
-                @Permission(strings = {Manifest.permission.READ_EXTERNAL_STORAGE}, alias = "legacyStorage")
-        }
-)
+@CapacitorPlugin(name = "NexoraDevice")
 public class NexoraDevicePlugin extends Plugin {
 
+    public static final int REQ_MEDIA_PERMS = 9102;
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final Object permLock = new Object();
+    private volatile PluginCall pendingPermCall = null;
 
     private boolean hasMediaAccess() {
         Context ctx = getContext();
+        if (ctx == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+                    || ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+                    || ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             return ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
                     || ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED;
@@ -80,22 +81,69 @@ public class NexoraDevicePlugin extends Plugin {
             call.resolve(res);
             return;
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            requestPermissionForAliases(new String[]{"mediaImages", "mediaVideo", "mediaAudio"}, call, "mediaPermCallback");
-        } else {
-            requestPermissionForAliases(new String[]{"legacyStorage"}, call, "mediaPermCallback");
+
+        AppCompatActivity act = getActivity();
+        if (act == null || act.isFinishing() || act.isDestroyed()) {
+            JSObject res = new JSObject();
+            res.put("granted", false);
+            call.resolve(res);
+            return;
         }
+
+        final List<String> perms = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            perms.add(Manifest.permission.READ_MEDIA_IMAGES);
+            perms.add(Manifest.permission.READ_MEDIA_VIDEO);
+            perms.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.READ_MEDIA_IMAGES);
+            perms.add(Manifest.permission.READ_MEDIA_VIDEO);
+        } else {
+            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+        }
+
+        PluginCall staleCall;
+        synchronized (permLock) {
+            staleCall = pendingPermCall;
+            pendingPermCall = call;
+        }
+        if (staleCall != null) {
+            try {
+                JSObject staleRes = new JSObject();
+                staleRes.put("granted", hasMediaAccess());
+                staleCall.resolve(staleRes);
+            } catch (Throwable ignored) {}
+        }
+
+        act.runOnUiThread(() -> {
+            try {
+                ActivityCompat.requestPermissions(act, perms.toArray(new String[0]), REQ_MEDIA_PERMS);
+            } catch (Throwable t) {
+                PluginCall active;
+                synchronized (permLock) {
+                    active = pendingPermCall;
+                    pendingPermCall = null;
+                }
+                if (active != null) {
+                    JSObject res = new JSObject();
+                    res.put("granted", hasMediaAccess());
+                    active.resolve(res);
+                }
+            }
+        });
     }
 
-    @PermissionCallback
-    private void mediaPermCallback(PluginCall call) {
-        boolean granted = hasMediaAccess()
-                || getPermissionState("mediaImages") == PermissionState.GRANTED
-                || getPermissionState("mediaVideo") == PermissionState.GRANTED
-                || getPermissionState("legacyStorage") == PermissionState.GRANTED;
-        JSObject res = new JSObject();
-        res.put("granted", granted);
-        call.resolve(res);
+    public void onNativePermissionsResult() {
+        PluginCall active;
+        synchronized (permLock) {
+            active = pendingPermCall;
+            pendingPermCall = null;
+        }
+        if (active != null) {
+            JSObject res = new JSObject();
+            res.put("granted", hasMediaAccess());
+            active.resolve(res);
+        }
     }
 
     @PluginMethod
