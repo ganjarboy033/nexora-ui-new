@@ -144,6 +144,16 @@ export async function getThumbnailCache(itemId: string): Promise<ThumbnailCacheR
   });
 }
 
+export async function deleteThumbnailCache(itemId: string): Promise<void> {
+  const db = await openNexoraDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_THUMBS, 'readwrite');
+    tx.objectStore(STORE_THUMBS).delete(itemId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 // ======================================================================
 // Isolated Channel Index Table (Multi-Index per source_id / channel_id)
 // ======================================================================

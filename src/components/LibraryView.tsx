@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import { useNexora } from '../state/NexoraContext';
 import { NxSource } from '../types/nexora';
-import { formatBytes, formatDateTime, shortSourceBadgeLabel } from '../utils/theme';
+import { formatBytes, formatDateTime, getUniqueMediaKey, shortSourceBadgeLabel } from '../utils/theme';
 import {
   GitHubLogoSvg,
   GoogleDriveLogoSvg,
@@ -483,7 +483,7 @@ export const LibraryView: React.FC = () => {
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 {selectedAlbumItems.map((it) => (
                   <div
-                    key={it.id}
+                    key={getUniqueMediaKey(it)}
                     onClick={() => openViewer(it)}
                     className="relative aspect-square rounded-xl border border-[var(--nx-border)] overflow-hidden cursor-pointer bg-[var(--nx-surface-variant)]/30"
                   >

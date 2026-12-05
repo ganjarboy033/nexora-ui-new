@@ -8,7 +8,9 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.hardware.biometrics.BiometricPrompt;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.CancellationSignal;
@@ -258,21 +260,43 @@ public class NexoraDevicePlugin extends Plugin {
             return;
         }
         executor.execute(() -> {
+            Bitmap bmp = null;
             try {
                 Uri uri = Uri.parse(contentUriStr);
                 ContentResolver cr = getContext().getContentResolver();
-                Bitmap bmp;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    bmp = cr.loadThumbnail(uri, new Size(maxSize, maxSize), null);
+                    try {
+                        bmp = cr.loadThumbnail(uri, new Size(maxSize, maxSize), null);
+                    } catch (Throwable ignored) {}
                 } else {
-                    long id = ContentUris.parseId(uri);
-                    String str = uri.toString();
-                    if (str.contains("/video/")) {
-                        bmp = MediaStore.Video.Thumbnails.getThumbnail(cr, id, MediaStore.Video.Thumbnails.MINI_KIND, null);
-                    } else {
-                        bmp = MediaStore.Images.Thumbnails.getThumbnail(cr, id, MediaStore.Images.Thumbnails.MINI_KIND, null);
+                    try {
+                        long id = ContentUris.parseId(uri);
+                        String str = uri.toString();
+                        if (str.contains("/video/")) {
+                            bmp = MediaStore.Video.Thumbnails.getThumbnail(cr, id, MediaStore.Video.Thumbnails.MINI_KIND, null);
+                        } else {
+                            bmp = MediaStore.Images.Thumbnails.getThumbnail(cr, id, MediaStore.Images.Thumbnails.MINI_KIND, null);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                // Fallback for video content URIs when MediaStore hasn't cached a thumbnail yet
+                if (bmp == null && contentUriStr.contains("/video")) {
+                    MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+                    try {
+                        mmr.setDataSource(getContext(), uri);
+                        Bitmap frame = mmr.getFrameAtTime(500000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                        if (frame == null) frame = mmr.getFrameAtTime(-1L);
+                        if (frame != null) {
+                            bmp = scaleBitmapDown(frame, maxSize);
+                            if (bmp != frame) frame.recycle();
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        try { mmr.release(); } catch (Throwable ignored) {}
                     }
                 }
+
                 if (bmp == null) {
                     JSObject res = new JSObject();
                     res.put("dataUrl", "");
@@ -280,15 +304,149 @@ public class NexoraDevicePlugin extends Plugin {
                     return;
                 }
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                bmp.compress(Bitmap.CompressFormat.JPEG, 78, baos);
+                bmp.compress(Bitmap.CompressFormat.JPEG, 80, baos);
                 bmp.recycle();
                 String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
                 JSObject res = new JSObject();
                 res.put("dataUrl", "data:image/jpeg;base64," + b64);
                 call.resolve(res);
             } catch (Exception e) {
+                if (bmp != null && !bmp.isRecycled()) bmp.recycle();
                 JSObject res = new JSObject();
                 res.put("dataUrl", "");
+                call.resolve(res);
+            }
+        });
+    }
+
+    private static Bitmap scaleBitmapDown(Bitmap src, int maxDim) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        if (w <= 0 || h <= 0 || (w <= maxDim && h <= maxDim)) return src;
+        float ratio = Math.min((float) maxDim / w, (float) maxDim / h);
+        int nw = Math.max(1, Math.round(w * ratio));
+        int nh = Math.max(1, Math.round(h * ratio));
+        return Bitmap.createScaledBitmap(src, nw, nh, true);
+    }
+
+    @PluginMethod
+    public void readContentHeader(PluginCall call) {
+        String contentUriStr = call.getString("contentUri", "");
+        Integer maxBytesObj = call.getInt("maxBytes", 65536);
+        int maxBytes = maxBytesObj != null ? Math.max(64, Math.min(262144, maxBytesObj)) : 65536;
+        if (contentUriStr == null || contentUriStr.isEmpty()) {
+            call.reject("contentUri kosong.");
+            return;
+        }
+        executor.execute(() -> {
+            try {
+                Uri uri = Uri.parse(contentUriStr);
+                try (InputStream in = getContext().getContentResolver().openInputStream(uri)) {
+                    if (in == null) {
+                        call.reject("Gagal membuka URI berkas.");
+                        return;
+                    }
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int total = 0;
+                    while (total < maxBytes) {
+                        int want = Math.min(buf.length, maxBytes - total);
+                        int n = in.read(buf, 0, want);
+                        if (n <= 0) break;
+                        baos.write(buf, 0, n);
+                        total += n;
+                    }
+                    JSObject res = new JSObject();
+                    res.put("base64Data", Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP));
+                    res.put("bytesRead", total);
+                    call.resolve(res);
+                }
+            } catch (Exception e) {
+                call.reject(e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void extractLocalThumbnail(PluginCall call) {
+        String localPath = call.getString("localPath", "");
+        boolean isVideo = Boolean.TRUE.equals(call.getBoolean("isVideo", true));
+        Integer maxSizeObj = call.getInt("maxSize", 360);
+        int maxSize = maxSizeObj != null ? maxSizeObj : 360;
+        if (localPath == null || localPath.isEmpty()) {
+            JSObject res = new JSObject();
+            res.put("dataUrl", "");
+            call.resolve(res);
+            return;
+        }
+        executor.execute(() -> {
+            Bitmap bmp = null;
+            int durationSec = 0;
+            int width = 0;
+            int height = 0;
+            try {
+                File f = new File(localPath);
+                if (!f.isFile() || f.length() < 32) {
+                    JSObject res = new JSObject();
+                    res.put("dataUrl", "");
+                    call.resolve(res);
+                    return;
+                }
+                if (isVideo) {
+                    MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+                    try {
+                        mmr.setDataSource(localPath);
+                        String durStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                        String wStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                        String hStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                        if (durStr != null) durationSec = (int) Math.round(Long.parseLong(durStr) / 1000.0);
+                        if (wStr != null) width = Integer.parseInt(wStr);
+                        if (hStr != null) height = Integer.parseInt(hStr);
+                        Bitmap frame = mmr.getFrameAtTime(500000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                        if (frame == null) frame = mmr.getFrameAtTime(-1L);
+                        if (frame != null) {
+                            bmp = scaleBitmapDown(frame, maxSize);
+                            if (bmp != frame) frame.recycle();
+                        }
+                    } finally {
+                        try { mmr.release(); } catch (Throwable ignored) {}
+                    }
+                } else {
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(localPath, bounds);
+                    width = bounds.outWidth;
+                    height = bounds.outHeight;
+                    int sample = 1;
+                    while ((bounds.outWidth / sample) > maxSize * 2 || (bounds.outHeight / sample) > maxSize * 2) {
+                        sample *= 2;
+                    }
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inSampleSize = sample;
+                    Bitmap decoded = BitmapFactory.decodeFile(localPath, opts);
+                    if (decoded != null) {
+                        bmp = scaleBitmapDown(decoded, maxSize);
+                        if (bmp != decoded) decoded.recycle();
+                    }
+                }
+                JSObject res = new JSObject();
+                if (bmp != null) {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 80, baos);
+                    bmp.recycle();
+                    res.put("dataUrl", "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP));
+                } else {
+                    res.put("dataUrl", "");
+                }
+                res.put("durationSec", durationSec);
+                res.put("width", width);
+                res.put("height", height);
+                call.resolve(res);
+            } catch (Throwable t) {
+                if (bmp != null && !bmp.isRecycled()) bmp.recycle();
+                JSObject res = new JSObject();
+                res.put("dataUrl", "");
+                res.put("error", t.getMessage() != null ? t.getMessage() : "decode_error");
                 call.resolve(res);
             }
         });

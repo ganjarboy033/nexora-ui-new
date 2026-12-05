@@ -49,7 +49,8 @@ export type MediaValidationStatus =
   | 'verified_photo'
   | 'verified_video'
   | 'disguised_archive'
-  | 'non_media';
+  | 'non_media'
+  | 'thumb_error';
 
 export type GalleryScope = 'local' | 'telegram' | 'other_clouds' | 'all';
 export type OtherCloudKind = 'gphotos' | 'gdrive' | 'github';

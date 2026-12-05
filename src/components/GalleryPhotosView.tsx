@@ -30,6 +30,7 @@ import {
   formatDayKey,
   formatDurationHMS,
   formatTimeHMS,
+  getUniqueMediaKey,
   inferKind,
   sourceLabel,
 } from '../utils/theme';
@@ -120,10 +121,19 @@ const PhotoTile: React.FC<{
   const tsMs = item.takenAtMs ?? item.createdAtMs;
   const isVerifiedMedia =
     thumb.mediaStatus === 'verified_photo' || thumb.mediaStatus === 'verified_video';
-  const isVerifiedVideo = thumb.mediaStatus === 'verified_video';
-  const isDisguisedArchive =
-    thumb.mediaStatus === 'disguised_archive' ||
-    /\.(zip|rar|7z|tar|gz|apk)\.(mp4|mov|mkv|avi|jpg|png)$/i.test(item.name);
+  const isVerifiedVideo =
+    thumb.mediaStatus === 'verified_video' ||
+    (thumb.mediaStatus === 'thumb_error' && kind === 'video');
+  const isDisguisedArchive = thumb.mediaStatus === 'disguised_archive';
+  const isConfirmedNonVideo =
+    isDisguisedArchive || thumb.mediaStatus === 'non_media';
+  const isThumbRetryable =
+    !isConfirmedNonVideo &&
+    (thumb.mediaStatus === 'thumb_error' ||
+      ((thumb.mediaStatus === 'verified_video' ||
+        thumb.mediaStatus === 'verified_photo' ||
+        thumb.mediaStatus === 'pending') &&
+        (kind === 'video' || kind === 'photo')));
 
   const aspectRatio = useMemo(() => {
     if (isVerifiedMedia && item.width && item.height && item.height > 0) {
@@ -143,8 +153,17 @@ const PhotoTile: React.FC<{
 
   return (
     <div
+      role="button"
+      tabIndex={0}
       style={justifiedStyle}
       onClick={() => (batchMode ? onToggleSelect() : onOpenViewer())}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          if (batchMode) onToggleSelect();
+          else onOpenViewer();
+        }
+      }}
       className={`group relative overflow-hidden rounded-xl border bg-[var(--nx-surface)] cursor-pointer transition-colors ${
         justified ? 'h-[155px] sm:h-[185px]' : 'aspect-square'
       } ${
@@ -153,7 +172,7 @@ const PhotoTile: React.FC<{
           : 'border-[var(--nx-border)] hover:border-[var(--nx-primary)]'
       }`}
     >
-      {/* Thumbnail / Disguised Archive / Non-Media Card Stage */}
+      {/* Thumbnail / Disguised Archive / Retryable Thumb Error Stage */}
       {isDisguisedArchive ? (
         <DisguisedArchiveBox
           item={item}
@@ -169,6 +188,27 @@ const PhotoTile: React.FC<{
           referrerPolicy="no-referrer"
           className="w-full h-full object-cover"
         />
+      ) : isThumbRetryable ? (
+        <div className="w-full h-full flex flex-col items-center justify-center p-2.5 text-center bg-[var(--nx-surface-variant)]/55">
+          <div className="w-9 h-9 rounded-xl bg-[var(--nx-primary-container)] text-[var(--nx-on-primary-container)] flex items-center justify-center mb-1 shrink-0">
+            <KindIcon kind={kind} className="w-4.5 h-4.5" />
+          </div>
+          <div className="text-[10.5px] font-semibold text-[var(--nx-text)] truncate max-w-full px-1">
+            {item.name}
+          </div>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              thumb.retry();
+            }}
+            className="mt-1.5 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--nx-primary)] text-white text-[9.5px] font-semibold hover:opacity-90 shadow-xs"
+            title={thumb.detectedSignature || 'Gagal memuat thumbnail (timeout/jaringan)'}
+          >
+            <RefreshCw className="w-2.5 h-2.5" />
+            Muat Ulang Thumbnail
+          </button>
+        </div>
       ) : (
         <div className="w-full h-full flex flex-col items-center justify-center p-2.5 text-center bg-[var(--nx-surface-variant)]/55">
           <div className="w-9 h-9 rounded-xl bg-[var(--nx-primary-container)] text-[var(--nx-on-primary-container)] flex items-center justify-center mb-1 shrink-0">
@@ -177,8 +217,9 @@ const PhotoTile: React.FC<{
           <div className="text-[10.5px] font-semibold text-[var(--nx-text)] truncate max-w-full px-1">
             {item.name}
           </div>
-          <div className="text-[9.5px] text-[var(--nx-muted)] tabular-nums mt-0.5">
-            {formatBytes(item.sizeBytes)} · Non-Video
+          <div className="text-[9.5px] text-[var(--nx-muted)] tabular-nums mt-0.5 truncate max-w-full">
+            {formatBytes(item.sizeBytes)} ·{' '}
+            {kind === 'video' ? 'Bukan Video (Arsip/Corrupt)' : 'Non-Media'}
           </div>
         </div>
       )}
@@ -651,7 +692,7 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
           <div className="flex items-center gap-2.5 overflow-x-auto nx-no-scrollbar pb-1">
             {memoryCards.map((m) => (
               <MemoryCard
-                key={m.item.id}
+                key={getUniqueMediaKey(m.item)}
                 title={m.title}
                 subtitle={m.subtitle}
                 item={m.item}
@@ -889,7 +930,7 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
               >
                 {group.items.map((item) => (
                   <PhotoTile
-                    key={item.id}
+                    key={getUniqueMediaKey(item)}
                     item={item}
                     justified={settings.justifiedGrid}
                     showThumbs={settings.showThumbs}

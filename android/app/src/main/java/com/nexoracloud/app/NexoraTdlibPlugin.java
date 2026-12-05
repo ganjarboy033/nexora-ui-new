@@ -987,6 +987,86 @@ public class NexoraTdlibPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void peekFileHeader(PluginCall call) {
+        Integer fileIdObj = call.getInt("fileId", 0);
+        int fileId = fileIdObj != null ? fileIdObj : 0;
+        Integer headerBytesObj = call.getInt("headerBytes", 65536);
+        int headerBytes = headerBytesObj != null ? Math.max(64, Math.min(262144, headerBytesObj)) : 65536;
+
+        if (fileId <= 0) {
+            JSObject out = new JSObject();
+            out.put("ok", false);
+            out.put("error", "TDLib fileId tidak valid.");
+            call.resolve(out);
+            return;
+        }
+
+        executor.execute(() -> {
+            try {
+                TdApi.File tdFile = (TdApi.File) callSync(new TdApi.GetFile(fileId), 15);
+                boolean hasChunk = tdFile.local != null
+                        && tdFile.local.path != null
+                        && !tdFile.local.path.isEmpty()
+                        && (tdFile.local.isDownloadingCompleted || tdFile.local.downloadedSize >= 64L);
+                if (!hasChunk) {
+                    tdFile = (TdApi.File) callSync(new TdApi.DownloadFile(fileId, 32, 0L, (long) headerBytes, true), 25);
+                }
+
+                String localPath = tdFile.local != null ? tdFile.local.path : "";
+                boolean isComplete = tdFile.local != null && tdFile.local.isDownloadingCompleted;
+                long dlSize = tdFile.local != null ? tdFile.local.downloadedSize : 0L;
+                if (localPath == null || localPath.isEmpty()) {
+                    JSObject out = new JSObject();
+                    out.put("ok", false);
+                    out.put("error", "Chunk awal TDLib belum tersedia.");
+                    call.resolve(out);
+                    return;
+                }
+
+                File f = new File(localPath);
+                if (!f.isFile() || (!isComplete && dlSize < 32L) || f.length() < 32L) {
+                    JSObject out = new JSObject();
+                    out.put("ok", false);
+                    out.put("error", "Chunk awal TDLib belum mencapai 32 byte.");
+                    call.resolve(out);
+                    return;
+                }
+
+                byte[] buf = new byte[Math.min(headerBytes, (int) f.length())];
+                int totalRead = 0;
+                try (InputStream in = new FileInputStream(f)) {
+                    while (totalRead < buf.length) {
+                        int n = in.read(buf, totalRead, buf.length - totalRead);
+                        if (n <= 0) break;
+                        totalRead += n;
+                    }
+                }
+
+                if (totalRead < 32) {
+                    JSObject out = new JSObject();
+                    out.put("ok", false);
+                    out.put("error", "Pembacaan header TDLib kurang dari 32 byte.");
+                    call.resolve(out);
+                    return;
+                }
+
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put("base64Data", Base64.encodeToString(buf, 0, totalRead, Base64.NO_WRAP));
+                res.put("bytesRead", totalRead);
+                res.put("isComplete", isComplete);
+                res.put("localPath", f.getAbsolutePath());
+                call.resolve(res);
+            } catch (Exception e) {
+                JSObject out = new JSObject();
+                out.put("ok", false);
+                out.put("error", e.getMessage() != null ? e.getMessage() : "Gagal mengunduh chunk TDLib.");
+                call.resolve(out);
+            }
+        });
+    }
+
+    @PluginMethod
     public void deleteMessages(PluginCall call) {
         long chatId = call.getLong("chatId", 0L);
         JSArray idsArr = call.getArray("messageIds");

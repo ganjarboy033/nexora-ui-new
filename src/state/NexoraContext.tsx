@@ -1828,12 +1828,22 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           .filter((e) => e.type === 'tree')
           .map((e) => ({ source: 'github' as NxSource, path: e.path }));
 
-        // Delta merge preserving existing validated metadata
+        // Delta merge preserving existing validated metadata (ignore transient errors/legacy poisoned cache)
         setItems((prev) => {
           const existingMap = new Map(prev.map((i) => [i.id, i]));
           const mergedGh = ghItems.map((n) => {
             const old = existingMap.get(n.id);
-            return old
+            const keepOldStatus =
+              old &&
+              old.mediaStatus &&
+              old.mediaStatus !== 'thumb_error' &&
+              !(
+                old.mediaStatus === 'non_media' &&
+                (!old.detectedSignature ||
+                  old.detectedSignature.startsWith('Metadata Remote') ||
+                  old.detectedSignature.includes('Tanpa track video valid'))
+              );
+            return keepOldStatus
               ? {
                   ...n,
                   mediaStatus: old.mediaStatus,
@@ -2035,7 +2045,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             const hist = await tdGetChatHistory(cid, 250);
             if (!ac.signal.aborted) {
               const mapped: NxItem[] = hist.items.map((h) => ({
-                id: `tdlib:${cid}:${h.messageId}`,
+                id: `tdlib:${cid}:${h.messageId}:${h.fileId || 0}`,
                 isFolder: false,
                 source: 'tdlib',
                 name: h.name,
@@ -2067,9 +2077,33 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               }));
               setItems((prev) => {
                 const existing = new Map(prev.map((p) => [p.id, p]));
+                const existingByMsg = new Map(
+                  prev
+                    .filter((p) => p.source === 'tdlib' && (p.channelId ?? 0) === cid && p.tdMessageId)
+                    .map((p) => [`${p.tdMessageId}:${p.tdFileId || 0}`, p])
+                );
                 const merged = mapped.map((m) => {
-                  const old = existing.get(m.id);
-                  return old ? { ...m, mediaStatus: old.mediaStatus, detectedMime: old.detectedMime, detectedSignature: old.detectedSignature } : m;
+                  const old =
+                    existing.get(m.id) ??
+                    existingByMsg.get(`${m.tdMessageId}:${m.tdFileId || 0}`);
+                  const keepOldStatus =
+                    old &&
+                    old.mediaStatus &&
+                    old.mediaStatus !== 'thumb_error' &&
+                    !(
+                      old.mediaStatus === 'non_media' &&
+                      (!old.detectedSignature ||
+                        old.detectedSignature.startsWith('Metadata Remote') ||
+                        old.detectedSignature.includes('Tanpa track video valid'))
+                    );
+                  return keepOldStatus
+                    ? {
+                        ...m,
+                        mediaStatus: old.mediaStatus,
+                        detectedMime: old.detectedMime,
+                        detectedSignature: old.detectedSignature,
+                      }
+                    : m;
                 });
                 const keepOther = prev.filter(
                   (p) => !(p.source === 'tdlib' && (p.channelId ?? 0) === cid && p.tdMessageId)
@@ -4344,8 +4378,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
         const res = await deviceScanMedia(400);
         const scanned: NxItem[] = res.items.map((m) => {
-          const isVideo = (m.mime || '').startsWith('video/');
-          const isDisguised = /\.(zip|rar|7z|tar|gz|apk)\.(mp4|mov|mkv|avi|jpg|png)$/i.test(
+          const isDisguisedName = /\.(zip|rar|7z|tar|gz|apk)\.(mp4|mov|mkv|avi|jpg|png)$/i.test(
             m.name
           );
           return {
@@ -4371,13 +4404,10 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             remoteSha: '',
             remoteExtra: '',
             channelKey: 'lokal:device',
-            mediaStatus: isDisguised
-              ? 'disguised_archive'
-              : isVideo
-                ? 'verified_video'
-                : 'verified_photo',
-            detectedMime: isDisguised ? 'application/zip' : m.mime,
-            detectedSignature: isDisguised ? 'ZIP Disguised' : m.mime,
+            // Defer real classification to ≥32-byte magic bytes validator (except explicit disguised archive names)
+            mediaStatus: isDisguisedName ? 'disguised_archive' : 'pending',
+            detectedMime: isDisguisedName ? 'application/zip' : '',
+            detectedSignature: isDisguisedName ? 'ZIP Disguised' : '',
             width: m.width || undefined,
             height: m.height || undefined,
             durationSec: m.durationSec || undefined,
@@ -4391,21 +4421,33 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           const existingMap = new Map(prev.map((i) => [i.id, i]));
           const mergedScanned = scanned.map((s) => {
             const old = existingMap.get(s.id);
-            return old
-              ? {
-                  ...s,
-                  backedUpAtMs: old.backedUpAtMs,
-                  syncStatus: old.syncStatus,
-                  uploadedTargets: old.uploadedTargets,
-                  uploadedLocations: old.uploadedLocations,
-                  presenceState: old.presenceState,
-                  inSafeVault: old.inSafeVault,
-                  channelId: old.channelId,
-                  tdFileId: old.tdFileId,
-                  tdMessageId: old.tdMessageId,
-                  sha256: old.sha256,
-                }
-              : s;
+            if (!old) return s;
+            const keepOldStatus =
+              old.mediaStatus &&
+              old.mediaStatus !== 'pending' &&
+              old.mediaStatus !== 'thumb_error' &&
+              !(
+                old.mediaStatus === 'non_media' &&
+                (!old.detectedSignature ||
+                  old.detectedSignature.startsWith('Metadata Remote') ||
+                  old.detectedSignature.includes('Tanpa track video valid'))
+              );
+            return {
+              ...s,
+              mediaStatus: keepOldStatus ? old.mediaStatus : s.mediaStatus,
+              detectedMime: keepOldStatus ? old.detectedMime : s.detectedMime,
+              detectedSignature: keepOldStatus ? old.detectedSignature : s.detectedSignature,
+              backedUpAtMs: old.backedUpAtMs,
+              syncStatus: old.syncStatus,
+              uploadedTargets: old.uploadedTargets,
+              uploadedLocations: old.uploadedLocations,
+              presenceState: old.presenceState,
+              inSafeVault: old.inSafeVault,
+              channelId: old.channelId,
+              tdFileId: old.tdFileId,
+              tdMessageId: old.tdMessageId,
+              sha256: old.sha256,
+            };
           });
           const nonMediaStore = prev.filter((i) => !i.id.startsWith('lokal:ms:'));
           return [...mergedScanned, ...nonMediaStore];
@@ -4577,7 +4619,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const hist = await tdGetChatHistory(chatId, 250);
       if (signal?.aborted) return;
       const mapped: NxItem[] = hist.items.map((h) => ({
-        id: `tdlib:${chatId}:${h.messageId}`,
+        id: `tdlib:${chatId}:${h.messageId}:${h.fileId || 0}`,
         isFolder: false,
         source: 'tdlib',
         name: h.name,
@@ -4608,8 +4650,34 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         presenceState: h.localPath ? 'both' : 'cloud_only',
       }));
       setItems((prev) => {
+        const existingByMsg = new Map(
+          prev
+            .filter((p) => p.source === 'tdlib' && (p.channelId ?? 0) === chatId && p.tdMessageId)
+            .map((p) => [`${p.tdMessageId}:${p.tdFileId || 0}`, p])
+        );
+        const merged = mapped.map((m) => {
+          const old = existingByMsg.get(`${m.tdMessageId}:${m.tdFileId || 0}`);
+          const keepOldStatus =
+            old &&
+            old.mediaStatus &&
+            old.mediaStatus !== 'thumb_error' &&
+            !(
+              old.mediaStatus === 'non_media' &&
+              (!old.detectedSignature ||
+                old.detectedSignature.startsWith('Metadata Remote') ||
+                old.detectedSignature.includes('Tanpa track video valid'))
+            );
+          return keepOldStatus
+            ? {
+                ...m,
+                mediaStatus: old.mediaStatus,
+                detectedMime: old.detectedMime,
+                detectedSignature: old.detectedSignature,
+              }
+            : m;
+        });
         const keep = prev.filter((p) => !(p.source === 'tdlib' && (p.channelId ?? 0) === chatId && p.tdMessageId));
-        return [...mapped, ...keep];
+        return [...merged, ...keep];
       });
     },
     [tdAuth.step]

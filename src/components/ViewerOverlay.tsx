@@ -12,6 +12,7 @@ import {
   Info,
   Loader2,
   PackageOpen,
+  RefreshCw,
   RotateCcw,
   Share2,
   ShieldAlert,
@@ -169,13 +170,23 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({ onDelete, onShowIn
 
   if (!viewerItem) return null;
 
-  const effectiveStatus = viewerItem.mediaStatus ?? validated.mediaStatus;
-  const effectiveSig = viewerItem.detectedSignature || validated.detectedSignature || viewerItem.mime;
-  const isVerifiedPhoto = effectiveStatus === 'verified_photo';
-  const isVerifiedVideo = effectiveStatus === 'verified_video';
-  const isDisguised =
-    effectiveStatus === 'disguised_archive' ||
-    /\.(zip|rar|7z|tar|gz|apk)\.(mp4|mov|mkv|avi|jpg|png)$/i.test(viewerItem.name);
+  const effectiveStatus =
+    validated.mediaStatus !== 'pending'
+      ? validated.mediaStatus
+      : (viewerItem.mediaStatus ?? 'pending');
+  const effectiveSig =
+    validated.detectedSignature || viewerItem.detectedSignature || viewerItem.mime;
+  const isDisguised = effectiveStatus === 'disguised_archive';
+  const isConfirmedNonMedia = effectiveStatus === 'non_media';
+  const isThumbError = effectiveStatus === 'thumb_error';
+  const isVerifiedPhoto =
+    !isDisguised &&
+    !isConfirmedNonMedia &&
+    (effectiveStatus === 'verified_photo' || (kind === 'photo' && Boolean(blobUrl)));
+  const isVerifiedVideo =
+    !isDisguised &&
+    !isConfirmedNonMedia &&
+    (effectiveStatus === 'verified_video' || (kind === 'video' && Boolean(blobUrl)));
 
   const uploadedTargets = deriveUploadedTargets(viewerItem);
   const presence = derivePresenceState(viewerItem);
@@ -265,8 +276,12 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({ onDelete, onShowIn
       : effectiveStatus === 'verified_video'
         ? 'Video Asli (Track Terverifikasi)'
         : isDisguised
-          ? 'Arsip / File Non-Video (Ekstensi Palsu)'
-          : 'Dokumen / Non-Media';
+          ? 'Bukan Video (Arsip/Corrupt)'
+          : isConfirmedNonMedia
+            ? 'Bukan Video / Non-Media'
+            : isThumbError
+              ? 'Gagal Memuat Thumbnail (Timeout/Jaringan)'
+              : 'Menunggu Verifikasi Media';
 
   return (
     <div
@@ -462,15 +477,17 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({ onDelete, onShowIn
               )}
             </div>
           ) : (
-            /* Clean Non-Video / Disguised Archive Inspection Card — NO <video> element! */
+            /* Clean Non-Video / Disguised Archive vs Thumbnail/Network Retry Card */
             <div className="max-w-md w-full p-6 rounded-2xl bg-[#24222B] border border-white/12 text-center space-y-3">
               <div className="w-14 h-14 mx-auto rounded-2xl bg-[#7C4DFF]/20 text-[#D0BCFF] flex items-center justify-center">
                 <KindIcon kind={isDisguised ? 'zip' : kind} className="w-7 h-7" />
               </div>
               <div className="text-sm font-bold truncate">{viewerItem.name}</div>
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/10 text-[11px] font-semibold">
-                {isDisguised ? (
+                {isDisguised || isConfirmedNonMedia ? (
                   <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+                ) : isThumbError ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-300" />
                 ) : (
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
                 )}
@@ -481,11 +498,24 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({ onDelete, onShowIn
                 {formatBytes(viewerItem.sizeBytes)}
               </div>
               <p className="text-xs text-white/60 leading-relaxed">
-                {isDisguised
-                  ? 'Validasi header/magic bytes menemukan berkas ini adalah arsip atau non-video (bukan aliran video MP4). Pemutar video dan thumbnail dinonaktifkan untuk mencegah error.'
-                  : 'Pratinjau visual tidak tersedia untuk tipe berkas non-media ini.'}
+                {isDisguised || isConfirmedNonMedia
+                  ? 'Validasi header/magic bytes (≥ 32 byte awal) menemukan berkas ini adalah arsip atau tidak memiliki atom MP4 (ftyp/moov) yang valid. Pemutar video dinonaktifkan.'
+                  : isThumbError || kind === 'video' || kind === 'photo'
+                    ? 'Media belum terunduh penuh atau ekstraksi thumbnail timeout. Coba muat ulang thumbnail atau unduh berkas langsung.'
+                    : 'Pratinjau visual tidak tersedia untuk tipe berkas non-media ini.'}
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {!isDisguised &&
+                  !isConfirmedNonMedia &&
+                  (isThumbError || kind === 'video' || kind === 'photo') && (
+                    <button
+                      type="button"
+                      onClick={() => validated.retry()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" /> Muat Ulang Thumbnail
+                    </button>
+                  )}
                 {(isDisguised || viewerItem.name.toLowerCase().endsWith('.zip')) && (
                   <button
                     type="button"

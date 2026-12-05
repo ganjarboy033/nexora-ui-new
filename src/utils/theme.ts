@@ -380,3 +380,29 @@ export function buildArchiveFolder(pattern: string, now = Date.now()): string {
       return '';
   }
 }
+
+export function getUniqueMediaKey(
+  item: Pick<
+    NxItem,
+    'id' | 'source' | 'channelId' | 'tdMessageId' | 'tdFileId' | 'contentUri' | 'remoteId'
+  >
+): string {
+  const parts: string[] = [item.source || 'lokal'];
+  if (item.channelId !== undefined && item.channelId !== null) {
+    parts.push(`ch:${item.channelId}`);
+  }
+  if (item.tdMessageId) {
+    parts.push(`msg:${item.tdMessageId}`);
+  }
+  if (item.tdFileId) {
+    parts.push(`file:${item.tdFileId}`);
+  }
+  if (item.contentUri) {
+    parts.push(`uri:${item.contentUri}`);
+  } else if (item.remoteId) {
+    parts.push(`rem:${item.remoteId}`);
+  }
+  parts.push(`id:${item.id}`);
+  return parts.join('|');
+}
+

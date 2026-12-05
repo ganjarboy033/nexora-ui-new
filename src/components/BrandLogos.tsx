@@ -222,8 +222,8 @@ export const DisguisedArchiveBox: React.FC<{
       {/* Subtle centered file info */}
       <div className="text-center max-w-full px-1 mt-2">
         <div className="text-[10.5px] font-semibold text-white/90 truncate">{item.name}</div>
-        <div className="text-[9.5px] text-white/55 tabular-nums mt-0.5">
-          {formatBytes(item.sizeBytes)} · Arsip Non-Video
+        <div className="text-[9.5px] text-white/60 tabular-nums mt-0.5">
+          {formatBytes(item.sizeBytes)} · Bukan Video (Arsip/Corrupt)
         </div>
       </div>
 

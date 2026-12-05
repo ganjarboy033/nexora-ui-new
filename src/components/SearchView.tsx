@@ -3,6 +3,7 @@ import {
   Clock,
   Filter,
   Play,
+  RefreshCw,
   Search,
   X,
 } from 'lucide-react';
@@ -14,6 +15,7 @@ import {
   formatDateTime,
   formatDurationHMS,
   formatTimeHMS,
+  getUniqueMediaKey,
   inferKind,
   sourceLabel,
 } from '../utils/theme';
@@ -41,9 +43,15 @@ const SearchResultCard: React.FC<{
   const ts = item.takenAtMs ?? item.createdAtMs;
   const isMedia =
     thumb.mediaStatus === 'verified_photo' || thumb.mediaStatus === 'verified_video';
-  const isDisguised =
-    thumb.mediaStatus === 'disguised_archive' ||
-    /\.(zip|rar|7z|tar|gz|apk)\.(mp4|mov|mkv|avi|jpg|png)$/i.test(item.name);
+  const isDisguised = thumb.mediaStatus === 'disguised_archive';
+  const isConfirmedNonVideo = isDisguised || thumb.mediaStatus === 'non_media';
+  const isThumbRetryable =
+    !isConfirmedNonVideo &&
+    (thumb.mediaStatus === 'thumb_error' ||
+      ((thumb.mediaStatus === 'verified_video' ||
+        thumb.mediaStatus === 'verified_photo' ||
+        thumb.mediaStatus === 'pending') &&
+        (kind === 'video' || kind === 'photo')));
 
   return (
     <div
@@ -74,20 +82,37 @@ const SearchResultCard: React.FC<{
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover"
           />
+        ) : isThumbRetryable ? (
+          <div className="w-full h-full flex flex-col items-center justify-center p-2 text-center">
+            <div className="w-9 h-9 rounded-xl bg-[var(--nx-primary-container)] text-[var(--nx-on-primary-container)] flex items-center justify-center mb-1">
+              <KindIcon kind={kind} className="w-4 h-4" />
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                thumb.retry();
+              }}
+              className="mt-1 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--nx-primary)] text-white text-[10px] font-semibold hover:opacity-90"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Muat Ulang Thumbnail
+            </button>
+          </div>
         ) : (
           <div className="w-full h-full flex flex-col items-center justify-center p-2 text-center">
             <div className="w-9 h-9 rounded-xl bg-[var(--nx-primary-container)] text-[var(--nx-on-primary-container)] flex items-center justify-center mb-1">
               <KindIcon kind={kind} className="w-4 h-4" />
             </div>
             <span className="text-[10px] font-medium text-[var(--nx-muted)]">
-              Non-Video / Arsip
+              {kind === 'video' ? 'Bukan Video (Arsip/Corrupt)' : 'Non-Media / Arsip'}
             </span>
           </div>
         )}
 
         <CardStatusOverlay item={item} showBadges={showBadges} />
 
-        {thumb.mediaStatus === 'verified_video' && !isDisguised && (
+        {(thumb.mediaStatus === 'verified_video' || (thumb.mediaStatus === 'thumb_error' && kind === 'video')) && !isDisguised && (
           <span className="absolute top-1.5 right-1.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px] font-mono tabular-nums">
             <Play className="w-2.5 h-2.5 fill-white" />
             {formatDurationHMS(thumb.durationSec ?? item.durationSec)}
@@ -382,7 +407,7 @@ export const SearchView: React.FC = () => {
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
             {results.slice(0, limit).map((item) => (
               <SearchResultCard
-                key={item.id}
+                key={getUniqueMediaKey(item)}
                 item={item}
                 showThumbs={settings.showThumbs}
                 showBadges={settings.showCardStatusBadges}

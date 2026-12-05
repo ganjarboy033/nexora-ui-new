@@ -111,6 +111,17 @@ interface NexoraTdlibPluginInterface {
     saveToDownloads?: boolean;
     transferId?: string;
   }): Promise<{ localPath: string; fileUri: string; downloadsUri: string; sizeBytes: number }>;
+  peekFileHeader(options: {
+    fileId: number;
+    headerBytes?: number;
+  }): Promise<{
+    ok: boolean;
+    base64Data?: string;
+    bytesRead?: number;
+    isComplete?: boolean;
+    localPath?: string;
+    error?: string;
+  }>;
   deleteMessages(options: { chatId: number; messageIds: number[] }): Promise<void>;
   addListener(
     eventName: 'tdAuthUpdate',
@@ -127,6 +138,15 @@ interface NexoraDevicePluginInterface {
   requestMediaPermissions(): Promise<{ granted: boolean }>;
   scanDeviceMedia(options?: { limit?: number }): Promise<{ items: NativeMediaEntry[]; count: number }>;
   getMediaThumbnail(options: { contentUri: string; maxSize?: number }): Promise<{ dataUrl: string }>;
+  readContentHeader(options: {
+    contentUri: string;
+    maxBytes?: number;
+  }): Promise<{ base64Data: string; bytesRead: number }>;
+  extractLocalThumbnail(options: {
+    localPath: string;
+    isVideo?: boolean;
+    maxSize?: number;
+  }): Promise<{ dataUrl: string; durationSec?: number; width?: number; height?: number; error?: string }>;
   readContentBytes(options: {
     contentUri: string;
     maxBytes?: number;
@@ -262,6 +282,10 @@ export function tdDownloadFile(options: Parameters<NexoraTdlibPluginInterface['d
   return NexoraTdlib.downloadFile(options);
 }
 
+export function tdPeekFileHeader(fileId: number, headerBytes = 65536) {
+  return NexoraTdlib.peekFileHeader({ fileId, headerBytes });
+}
+
 export function tdDeleteMessages(chatId: number, messageIds: number[]) {
   return NexoraTdlib.deleteMessages({ chatId, messageIds });
 }
@@ -288,6 +312,14 @@ export function deviceScanMedia(limit = 400) {
 
 export function deviceGetThumb(contentUri: string, maxSize = 360) {
   return NexoraDevice.getMediaThumbnail({ contentUri, maxSize });
+}
+
+export function deviceReadHeader(contentUri: string, maxBytes = 65536) {
+  return NexoraDevice.readContentHeader({ contentUri, maxBytes });
+}
+
+export function deviceExtractLocalThumb(localPath: string, isVideo = true, maxSize = 360) {
+  return NexoraDevice.extractLocalThumbnail({ localPath, isVideo, maxSize });
 }
 
 export function deviceReadBytes(contentUri: string, maxBytes = 25 * 1024 * 1024) {

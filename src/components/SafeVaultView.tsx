@@ -6,6 +6,7 @@ import {
   Lock,
   Play,
   Plus,
+  RefreshCw,
   ShieldCheck,
   ShieldOff,
   Unlock,
@@ -13,7 +14,7 @@ import {
 } from 'lucide-react';
 import { useNexora } from '../state/NexoraContext';
 import { NxItem } from '../types/nexora';
-import { formatDurationHMS, formatTimeHMS, inferKind } from '../utils/theme';
+import { formatDurationHMS, formatTimeHMS, getUniqueMediaKey, inferKind } from '../utils/theme';
 import { CardStatusOverlay, DisguisedArchiveBox } from './BrandLogos';
 import { KindIcon, useValidatedThumbnail } from './FileIcon';
 
@@ -34,10 +35,24 @@ const VaultGridCard: React.FC<{
   const isDisguised =
     thumb.mediaStatus === 'disguised_archive' ||
     /\.(zip|rar|7z|tar|gz|apk)\.(mp4|mov|mkv|avi|jpg|png)$/i.test(item.name);
+  const isConfirmedNonMedia = !isDisguised && thumb.mediaStatus === 'non_media';
+  const isThumbRetryable =
+    !isDisguised &&
+    !isConfirmedNonMedia &&
+    (thumb.mediaStatus === 'thumb_error' ||
+      ((kind === 'video' || kind === 'photo') && !thumb.loading && !thumb.thumbUrl));
 
   return (
     <div
+      role="button"
+      tabIndex={0}
       onClick={onOpen}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onOpen();
+        }
+      }}
       className="group relative aspect-square rounded-2xl overflow-hidden border border-[var(--nx-border)] bg-[var(--nx-surface)] cursor-pointer hover:border-[var(--nx-primary)] transition-colors"
     >
       {isDisguised ? (
@@ -55,12 +70,35 @@ const VaultGridCard: React.FC<{
           referrerPolicy="no-referrer"
           className="w-full h-full object-cover"
         />
+      ) : isThumbRetryable ? (
+        <div className="w-full h-full flex flex-col items-center justify-center p-2.5 text-center bg-[var(--nx-surface-variant)]/60 gap-1">
+          <div className="w-8 h-8 rounded-xl bg-[var(--nx-primary-container)] text-[var(--nx-on-primary-container)] flex items-center justify-center">
+            <KindIcon kind={kind} className="w-4 h-4" />
+          </div>
+          <div className="text-[10.5px] font-semibold truncate max-w-full">{item.name}</div>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              thumb.retry();
+            }}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--nx-primary)] text-white text-[9.5px] font-semibold hover:opacity-90"
+          >
+            <RefreshCw className="w-2.5 h-2.5" />
+            Muat Ulang Thumbnail
+          </button>
+        </div>
       ) : (
         <div className="w-full h-full flex flex-col items-center justify-center p-2.5 text-center bg-[var(--nx-surface-variant)]/50">
           <div className="w-9 h-9 rounded-xl bg-[var(--nx-primary-container)] text-[var(--nx-on-primary-container)] flex items-center justify-center mb-1">
             <KindIcon kind={kind} className="w-4 h-4" />
           </div>
           <div className="text-[11px] font-semibold truncate max-w-full">{item.name}</div>
+          {isConfirmedNonMedia && (
+            <div className="text-[9.5px] text-amber-600 dark:text-amber-400 font-medium mt-0.5">
+              Bukan Video (Arsip/Corrupt)
+            </div>
+          )}
         </div>
       )}
 
@@ -348,7 +386,7 @@ export const SafeVaultView: React.FC = () => {
         <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-5 gap-2.5">
           {safeVaultItems.map((it) => (
             <VaultGridCard
-              key={it.id}
+              key={getUniqueMediaKey(it)}
               item={it}
               showThumbs={settings.showThumbs}
               showBadges={settings.showCardStatusBadges}
@@ -395,7 +433,7 @@ export const SafeVaultView: React.FC = () => {
               ) : (
                 nonVaultCandidates.map((it) => (
                   <button
-                    key={it.id}
+                    key={getUniqueMediaKey(it)}
                     type="button"
                     onClick={() => toggleSafeVaultItem(it)}
                     className="w-full flex items-center justify-between gap-3 py-2.5 px-2 rounded-xl hover:bg-[var(--nx-surface-variant)] text-left"

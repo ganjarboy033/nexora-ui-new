@@ -48,6 +48,7 @@ import {
   formatBytes,
   formatDateTime,
   formatTimeHMS,
+  getUniqueMediaKey,
   NEXORA_ACCENT_PRESETS,
   sourceLabel,
 } from '../utils/theme';
@@ -456,7 +457,7 @@ export const FilesTab: React.FC<ExplorerProps> = ({
             const checked = selectedIds.has(item.id);
             return (
               <div
-                key={item.id}
+                key={getUniqueMediaKey(item)}
                 className={`group relative aspect-square rounded-xl border overflow-hidden bg-[var(--nx-surface)] cursor-pointer transition-colors ${
                   checked
                     ? 'border-[var(--nx-primary)] ring-1 ring-[var(--nx-primary)]'
@@ -526,7 +527,7 @@ export const FilesTab: React.FC<ExplorerProps> = ({
 
             return (
               <div
-                key={item.id}
+                key={getUniqueMediaKey(item)}
                 className={`flex items-center gap-3 px-3.5 ${rowPadding} hover:bg-[var(--nx-surface-variant)]/50 transition-colors ${
                   checked ? 'bg-[var(--nx-primary-container)]/35' : ''
                 }`}
