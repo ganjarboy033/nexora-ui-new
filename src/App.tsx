@@ -312,7 +312,7 @@ const NexoraShell: React.FC = () => {
         >
           {(
             [
-              ['photos', 'Foto', ImageIcon, isPhotos],
+              ['photos', 'Galeri', ImageIcon, isPhotos],
               ['aman', 'Aman', FolderLock, isAman],
               ['album', 'Album', Layers, isAlbum],
               ['cari', 'Cari', Search, isCari],

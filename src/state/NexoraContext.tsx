@@ -18,6 +18,7 @@ import {
   CloudProviderId,
   CustomAlbum,
   DeviceStorageStats,
+  GalleryMediaTab,
   GalleryScope,
   LocalShareLink,
   MainTab,
@@ -162,7 +163,7 @@ export const DEFAULT_SETTINGS: NxSettingsState = {
   chunkMb: 1900,
   archivePattern: 'year/month/day/hour',
   transferNotifications: true,
-  defaultGalleryScope: 'local',
+  defaultGalleryScope: 'all',
   localDbEncrypted: true,
   revealSecretsGlobally: false,
   startTab: 'photos',
@@ -249,6 +250,7 @@ interface PersistedState {
   lastActiveAt: number;
   activeChannelKey: string;
   galleryScope?: GalleryScope;
+  galleryMediaTab?: GalleryMediaTab;
   otherCloudKind?: OtherCloudKind;
   autoBackupRules?: AutoBackupRule[];
   items: NxItem[];
@@ -313,7 +315,8 @@ function loadPersistedState(): PersistedState {
         : 'Web Browser',
     lastActiveAt: Date.now(),
     activeChannelKey: 'all',
-    galleryScope: 'local',
+    galleryScope: 'all',
+    galleryMediaTab: 'all',
     otherCloudKind: 'gphotos',
     autoBackupRules: DEFAULT_AUTO_BACKUP_RULES,
     items: [],
@@ -390,9 +393,11 @@ interface NexoraContextValue {
   toast: string | null;
   showToast: (msg: string) => void;
 
-  // 3-Scope Gallery & Status Filter
+  // Gallery Scopes, Media Tabs & Status Filter
   galleryScope: GalleryScope;
   setGalleryScope: (scope: GalleryScope) => void;
+  galleryMediaTab: GalleryMediaTab;
+  setGalleryMediaTab: (tab: GalleryMediaTab) => void;
   otherCloudKind: OtherCloudKind;
   setOtherCloudKind: (kind: OtherCloudKind) => void;
   statusFilter: StatusFilterMode;
@@ -451,6 +456,7 @@ interface NexoraContextValue {
   selectedIds: Set<string>;
   toggleSelect: (id: string) => void;
   selectAllVisible: (gallery: boolean) => void;
+  toggleSelectAllIds: (ids: string[]) => void;
   loading: boolean;
   refreshCatalog: () => Promise<void>;
 
@@ -801,9 +807,12 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const [settings, setSettings] = useState<NxSettingsState>(initial.settings);
 
-  // 3-Scope Gallery & Status Filtering
+  // Gallery Scopes, Media Tabs & Status Filtering
   const [galleryScope, setGalleryScope] = useState<GalleryScope>(
-    initial.galleryScope ?? initial.settings.defaultGalleryScope ?? 'local'
+    initial.galleryScope ?? initial.settings.defaultGalleryScope ?? 'all'
+  );
+  const [galleryMediaTab, setGalleryMediaTab] = useState<GalleryMediaTab>(
+    initial.galleryMediaTab ?? 'all'
   );
   const [otherCloudKind, setOtherCloudKind] = useState<OtherCloudKind>(
     initial.otherCloudKind ?? 'gphotos'
@@ -1072,6 +1081,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         lastActiveAt,
         activeChannelKey,
         galleryScope,
+        galleryMediaTab,
         otherCloudKind,
         autoBackupRules,
         items,
@@ -1102,6 +1112,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     lastActiveAt,
     activeChannelKey,
     galleryScope,
+    galleryMediaTab,
     otherCloudKind,
     autoBackupRules,
     items,
@@ -1546,6 +1557,13 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     },
     [visibleFolders, visibleFiles]
   );
+
+  const toggleSelectAllIds = useCallback((ids: string[]) => {
+    setSelectedIds((prev) => {
+      const allSelected = ids.length > 0 && ids.every((id) => prev.has(id));
+      return allSelected ? new Set() : new Set(ids);
+    });
+  }, []);
 
   const bytesBySource = useMemo(() => {
     const acc: Record<NxSource, number> = {
@@ -5062,6 +5080,8 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     showToast,
     galleryScope,
     setGalleryScope,
+    galleryMediaTab,
+    setGalleryMediaTab,
     otherCloudKind,
     setOtherCloudKind,
     statusFilter,
@@ -5106,6 +5126,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     selectedIds,
     toggleSelect,
     selectAllVisible,
+    toggleSelectAllIds,
     loading,
     refreshCatalog,
     items,

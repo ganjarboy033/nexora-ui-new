@@ -40,6 +40,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -67,17 +68,35 @@ public class NexoraDevicePlugin extends Plugin {
         return ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
+    private boolean hasFullMediaPermissions() {
+        Context ctx = getContext();
+        if (ctx == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            boolean hasImg = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED;
+            boolean hasVid = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED;
+            boolean hasSel = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED;
+            return (hasImg && hasVid) || hasSel;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            boolean hasImg = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED;
+            boolean hasVid = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED;
+            return hasImg && hasVid;
+        }
+        return ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
     @PluginMethod
     public void checkMediaPermissions(PluginCall call) {
         JSObject res = new JSObject();
         res.put("granted", hasMediaAccess());
+        res.put("fullGranted", hasFullMediaPermissions());
         res.put("sdkInt", Build.VERSION.SDK_INT);
         call.resolve(res);
     }
 
     @PluginMethod
     public void requestMediaPermissions(PluginCall call) {
-        if (hasMediaAccess()) {
+        if (hasFullMediaPermissions()) {
             JSObject res = new JSObject();
             res.put("granted", true);
             call.resolve(res);
@@ -85,23 +104,41 @@ public class NexoraDevicePlugin extends Plugin {
         }
 
         AppCompatActivity act = getActivity();
-        if (act == null || act.isFinishing() || act.isDestroyed()) {
+        Context ctx = getContext();
+        if (act == null || ctx == null || act.isFinishing() || act.isDestroyed()) {
             JSObject res = new JSObject();
-            res.put("granted", false);
+            res.put("granted", hasMediaAccess());
             call.resolve(res);
             return;
         }
 
         final List<String> perms = new ArrayList<>();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            perms.add(Manifest.permission.READ_MEDIA_IMAGES);
-            perms.add(Manifest.permission.READ_MEDIA_VIDEO);
-            perms.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED);
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.READ_MEDIA_IMAGES);
+            }
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.READ_MEDIA_VIDEO);
+            }
+            if (!perms.isEmpty()) {
+                perms.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED);
+            }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms.add(Manifest.permission.READ_MEDIA_IMAGES);
-            perms.add(Manifest.permission.READ_MEDIA_VIDEO);
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.READ_MEDIA_IMAGES);
+            }
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.READ_MEDIA_VIDEO);
+            }
         } else {
             perms.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+        }
+
+        if (perms.isEmpty()) {
+            JSObject res = new JSObject();
+            res.put("granted", hasMediaAccess());
+            call.resolve(res);
+            return;
         }
 
         PluginCall staleCall;
@@ -151,7 +188,7 @@ public class NexoraDevicePlugin extends Plugin {
     @PluginMethod
     public void scanDeviceMedia(PluginCall call) {
         Integer limitObj = call.getInt("limit", 400);
-        int maxCount = limitObj != null ? Math.max(20, Math.min(2000, limitObj)) : 400;
+        int perTypeLimit = limitObj != null ? Math.max(20, Math.min(2000, limitObj)) : 400;
 
         if (!hasMediaAccess()) {
             call.reject("Izin akses media perangkat belum diberikan.");
@@ -160,15 +197,29 @@ public class NexoraDevicePlugin extends Plugin {
 
         executor.execute(() -> {
             try {
-                JSArray items = new JSArray();
+                List<JSObject> merged = new ArrayList<>();
                 ContentResolver cr = getContext().getContentResolver();
 
-                // 1. Scan Photos
-                queryMediaStore(cr, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, maxCount, items);
+                // 1. Scan Photos independently up to perTypeLimit
+                try {
+                    queryMediaStore(cr, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, perTypeLimit, merged);
+                } catch (SecurityException ignored) {}
 
-                // 2. Scan Videos
-                if (items.length() < maxCount) {
-                    queryMediaStore(cr, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, maxCount - items.length(), items);
+                // 2. Scan Videos independently up to perTypeLimit (never starved by photo count)
+                try {
+                    queryMediaStore(cr, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, perTypeLimit, merged);
+                } catch (SecurityException ignored) {}
+
+                // 3. Merge-sort combined photos & videos newest-first by modifiedAtMs / takenAtMs
+                Collections.sort(merged, (a, b) -> {
+                    long ta = a.optLong("modifiedAtMs", a.optLong("takenAtMs", 0L));
+                    long tb = b.optLong("modifiedAtMs", b.optLong("takenAtMs", 0L));
+                    return Long.compare(tb, ta);
+                });
+
+                JSArray items = new JSArray();
+                for (JSObject row : merged) {
+                    items.put(row);
                 }
 
                 JSObject res = new JSObject();
@@ -181,7 +232,7 @@ public class NexoraDevicePlugin extends Plugin {
         });
     }
 
-    private void queryMediaStore(ContentResolver cr, Uri collection, boolean isVideo, int limit, JSArray out) {
+    private void queryMediaStore(ContentResolver cr, Uri collection, boolean isVideo, int limit, List<JSObject> out) {
         String[] projection = new String[]{
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.DISPLAY_NAME,
@@ -244,7 +295,7 @@ public class NexoraDevicePlugin extends Plugin {
                 row.put("height", height);
                 row.put("durationSec", durMs > 0L ? Math.round(durMs / 1000.0) : 0);
                 row.put("localPath", dataPath != null && !dataPath.isEmpty() ? dataPath : bucket + "/" + name);
-                out.put(row);
+                out.add(row);
                 count++;
             }
         }

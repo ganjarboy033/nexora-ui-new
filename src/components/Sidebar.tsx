@@ -196,7 +196,7 @@ export const Sidebar: React.FC = () => {
               className={navItemClass(!subPage && tab === 'photos')}
             >
               <ImageIcon className="w-4 h-4 shrink-0" />
-              <span className="flex-1 truncate">Foto & Galeri</span>
+              <span className="flex-1 truncate">Galeri & Berkas</span>
             </button>
             <button
               type="button"
@@ -246,6 +246,17 @@ export const Sidebar: React.FC = () => {
             Indeks Channel & Cloud
           </div>
           <div className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setGalleryScope('all');
+                goTab('photos');
+              }}
+              className={navItemClass(false)}
+            >
+              <Layers className="w-4 h-4 shrink-0" />
+              <span className="flex-1 truncate">Semua (Lokal & Cloud)</span>
+            </button>
             <button
               type="button"
               onClick={() => {

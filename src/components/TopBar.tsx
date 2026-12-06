@@ -140,7 +140,7 @@ export const TopBar: React.FC = () => {
               <div className="hidden lg:flex items-center gap-1 p-1 rounded-xl bg-[var(--nx-surface-variant)] shrink-0">
                 {(
                   [
-                    ['photos', 'Foto'],
+                    ['photos', 'Galeri'],
                     ['aman', 'Aman'],
                     ['album', 'Album'],
                     ['cari', 'Cari'],
@@ -372,12 +372,12 @@ export const TopBar: React.FC = () => {
             )}
             <span className="truncate tabular-nums">
               {backupStats.uploadingCount > 0
-                ? `Mencadangkan ${backupStats.uploadingCount} foto / file...`
+                ? `Mencadangkan ${backupStats.uploadingCount} media / berkas...`
                 : backupStats.failedCount > 0
-                  ? `${backupStats.failedCount} gagal upload • Ketuk ulang`
+                  ? `${backupStats.failedCount} gagal upload · Ketuk ulang`
                   : backupStats.pending > 0
-                    ? `Mencadangkan foto / file (${backupStats.pending} menunggu)`
-                    : 'Semua foto / file tercadangkan'}
+                    ? `Mencadangkan media / berkas (${backupStats.pending} menunggu)`
+                    : 'Semua media & berkas tercadangkan'}
             </span>
           </button>
 

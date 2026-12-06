@@ -156,12 +156,13 @@ export const NxUploadPage: React.FC = () => {
           <UploadCloud className="w-6 h-6" />
         </div>
         <div className="text-sm font-bold text-[var(--nx-text)]">
-          Pilih Berkas atau Folder untuk Diunggah
+          Pilih Semua Jenis Berkas, Foto, Video, Dokumen, atau Folder
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2">
           <input
             ref={fileInputRef}
             type="file"
+            accept="*/*"
             multiple
             className="hidden"
             onChange={(e) => {

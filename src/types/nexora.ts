@@ -53,6 +53,7 @@ export type MediaValidationStatus =
   | 'thumb_error';
 
 export type GalleryScope = 'local' | 'telegram' | 'other_clouds' | 'all';
+export type GalleryMediaTab = 'all' | 'videos' | 'photos' | 'albums';
 export type OtherCloudKind = 'gphotos' | 'gdrive' | 'github';
 export type StatusFilterMode =
   | 'all'
