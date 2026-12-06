@@ -15,6 +15,7 @@ import {
 import { useNexora } from '../state/NexoraContext';
 import { NxItem } from '../types/nexora';
 import { formatDurationHMS, formatTimeHMS, getUniqueMediaKey, inferKind } from '../utils/theme';
+import { useLongPressPreview } from '../utils/useLongPressPreview';
 import { CardStatusOverlay, DisguisedArchiveBox } from './BrandLogos';
 import { KindIcon, useValidatedThumbnail } from './FileIcon';
 
@@ -28,6 +29,7 @@ const VaultGridCard: React.FC<{
 }> = ({ item, showThumbs, showBadges, showTimeOverlay, onOpen, onRemoveFromVault }) => {
   const { updateItemMediaMeta } = useNexora();
   const thumb = useValidatedThumbnail(item, showThumbs, updateItemMediaMeta);
+  const { handlers: longPressHandlers, consumeLongPress } = useLongPressPreview(onOpen);
   const kind = inferKind(item.mime, item.name);
   const ts = item.takenAtMs ?? item.createdAtMs;
   const isVerifiedMedia =
@@ -46,7 +48,11 @@ const VaultGridCard: React.FC<{
     <div
       role="button"
       tabIndex={0}
-      onClick={onOpen}
+      {...longPressHandlers}
+      onClick={() => {
+        if (consumeLongPress()) return;
+        onOpen();
+      }}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
@@ -147,6 +153,7 @@ export const SafeVaultView: React.FC = () => {
     showToast,
     nativeAndroid,
     unlockSafeWithBiometric,
+    registerBackHandler,
   } = useNexora();
 
   const [pinEntry, setPinEntry] = useState('');
@@ -154,6 +161,16 @@ export const SafeVaultView: React.FC = () => {
   const [setupStage, setSetupStage] = useState<'create' | 'confirm'>('create');
   const [errorMsg, setErrorMsg] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
+
+  useEffect(() => {
+    return registerBackHandler('safevault_picker', 92, () => {
+      if (pickerOpen) {
+        setPickerOpen(false);
+        return true;
+      }
+      return false;
+    });
+  }, [registerBackHandler, pickerOpen]);
 
   const nonVaultCandidates = useMemo(
     () =>

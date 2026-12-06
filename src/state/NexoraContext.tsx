@@ -61,6 +61,7 @@ import {
   sourceLabel,
 } from '../utils/theme';
 import {
+  BgSyncTransferJob,
   clearAllBlobs,
   computeSha256,
   createZipFromBlobs,
@@ -85,10 +86,15 @@ import {
   deviceCheckPerms,
   deviceGetStorageStats,
   deviceReadBytes,
+  deviceRequestNotifPermission,
   deviceRequestPerms,
   deviceSaveToDownloads,
   deviceScanMedia,
+  deviceStartTransferService,
+  deviceStopTransferService,
+  deviceUpdateTransferService,
   isNativeAndroid,
+  onDeviceTransferCancelled,
   onTdAuthUpdate,
   onTdTransferProgress,
   tdCreatePrivateChannel,
@@ -109,6 +115,13 @@ import {
   tdTestConnection,
   tdUploadFile,
 } from '../utils/nativeBridge';
+import {
+  completeWebBackgroundTransfer,
+  initWebPwaSync,
+  queueWebBackgroundTransfer,
+  requestWebNotificationPermission,
+  SwBgSyncMessage,
+} from '../utils/pwaSync';
 
 const STORAGE_KEY = 'nexora_cloud_state_v2';
 const VAULT_KEY = 'nexora_credentials_vault_v2';
@@ -390,6 +403,7 @@ interface NexoraContextValue {
   closeAllPages: () => void;
   drawerOpen: boolean;
   setDrawerOpen: (open: boolean) => void;
+  registerBackHandler: (id: string, priority: number, fn: () => boolean) => () => void;
   toast: string | null;
   showToast: (msg: string) => void;
 
@@ -834,18 +848,47 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Navigation & UI
   const [tab, setTabState] = useState<MainTab>(initial.settings.startTab || 'photos');
   const [pageStack, setPageStack] = useState<SubPageId[]>([]);
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerOpen, setDrawerOpenState] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const nativeAndroid = useMemo(() => isNativeAndroid(), []);
   const [deviceStorageStats, setDeviceStorageStats] = useState<DeviceStorageStats | null>(null);
   const nativeBootstrappedRef = useRef(false);
 
-  const setTab = useCallback((nextTab: MainTab) => {
-    setTabState(nextTab);
-    if (nextTab !== 'aman') {
-      setIsSafeUnlocked(false);
+  // Navigation stack refs & back handler registry
+  const tabHistoryRef = useRef<MainTab[]>([]);
+  const backHandlersRef = useRef<Map<string, { priority: number; fn: () => boolean }>>(new Map());
+  const lastExitAttemptRef = useRef(0);
+  const navDepthRef = useRef(0);
+  const suppressPopStateRef = useRef(false);
+
+  const pushHistoryMarker = useCallback((tag: string) => {
+    if (typeof window === 'undefined' || !window.history?.pushState) return;
+    try {
+      window.history.pushState({ nxDepth: ++navDepthRef.current, tag }, '');
+    } catch {
+      // ignore sandboxed history restrictions
     }
   }, []);
+
+  const registerBackHandler = useCallback(
+    (id: string, priority: number, fn: () => boolean) => {
+      backHandlersRef.current.set(id, { priority, fn });
+      return () => {
+        backHandlersRef.current.delete(id);
+      };
+    },
+    []
+  );
+
+  const setDrawerOpen = useCallback(
+    (open: boolean) => {
+      setDrawerOpenState((prev) => {
+        if (open && !prev) pushHistoryMarker('drawer');
+        return open;
+      });
+    },
+    [pushHistoryMarker]
+  );
 
   // Guarded action locks (prevents double-click freezes & duplicate execution)
   const [busyActions, setBusyActions] = useState<Set<string>>(new Set());
@@ -853,14 +896,56 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Explorer state
   const [filter, setFilter] = useState<ExplorerFilter>('all');
   const [query, setQuery] = useState('');
-  const [filesFolder, setFilesFolder] = useState('');
-  const [galleryFolder, setGalleryFolder] = useState('');
+  const [filesFolder, setFilesFolderState] = useState('');
+  const [galleryFolder, setGalleryFolderState] = useState('');
   const [batchMode, setBatchModeState] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
 
   const [viewerItem, setViewerItem] = useState<NxItem | null>(null);
   const [detailItem, setDetailItem] = useState<NxItem | null>(null);
+
+  const setTab = useCallback(
+    (nextTab: MainTab) => {
+      setTabState((prev) => {
+        if (prev !== nextTab) {
+          if (tabHistoryRef.current[tabHistoryRef.current.length - 1] !== prev) {
+            tabHistoryRef.current = [...tabHistoryRef.current, prev].slice(-25);
+          }
+          pushHistoryMarker(`tab:${nextTab}`);
+        }
+        return nextTab;
+      });
+      if (nextTab !== 'aman') {
+        setIsSafeUnlocked(false);
+      }
+    },
+    [pushHistoryMarker]
+  );
+
+  const setFilesFolder = useCallback(
+    (path: string) => {
+      setFilesFolderState((prev) => {
+        if (path && path !== prev && path.length > prev.length) {
+          pushHistoryMarker(`files:${path}`);
+        }
+        return path;
+      });
+    },
+    [pushHistoryMarker]
+  );
+
+  const setGalleryFolder = useCallback(
+    (path: string) => {
+      setGalleryFolderState((prev) => {
+        if (path && path !== prev && path.length > prev.length) {
+          pushHistoryMarker(`gallery:${path}`);
+        }
+        return path;
+      });
+    },
+    [pushHistoryMarker]
+  );
 
   const [logs, setLogs] = useState<AppLogEntry[]>(() => [
     {
@@ -1158,10 +1243,17 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const archived = useMemo(() => new Set(archivedList), [archivedList]);
   const cached = useMemo(() => new Set(cachedList), [cachedList]);
 
-  const openPage = useCallback((page: SubPageId) => {
-    setDrawerOpen(false);
-    setPageStack((prev) => (prev[prev.length - 1] === page ? prev : [...prev, page]));
-  }, []);
+  const openPage = useCallback(
+    (page: SubPageId) => {
+      setDrawerOpenState(false);
+      setPageStack((prev) => {
+        if (prev[prev.length - 1] === page) return prev;
+        pushHistoryMarker(`page:${page}`);
+        return [...prev, page];
+      });
+    },
+    [pushHistoryMarker]
+  );
 
   const closePage = useCallback(() => {
     setPageStack((prev) => prev.slice(0, -1));
@@ -1173,10 +1265,16 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const subPage = pageStack.length > 0 ? pageStack[pageStack.length - 1] : null;
 
-  const setBatchMode = useCallback((on: boolean) => {
-    setBatchModeState(on);
-    if (!on) setSelectedIds(new Set());
-  }, []);
+  const setBatchMode = useCallback(
+    (on: boolean) => {
+      setBatchModeState((prev) => {
+        if (on && !prev) pushHistoryMarker('batch');
+        return on;
+      });
+      if (!on) setSelectedIds(new Set());
+    },
+    [pushHistoryMarker]
+  );
 
   const toggleSelect = useCallback((id: string) => {
     setSelectedIds((prev) => {
@@ -1708,9 +1806,12 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setDestinationSheetMode(mode);
       setDestinationPreselectedItems(preselected);
       setDestinationFolderHint(folderHint);
-      setDestinationSheetOpen(true);
+      setDestinationSheetOpen((prev) => {
+        if (!prev) pushHistoryMarker(`dest:${mode}`);
+        return true;
+      });
     },
-    []
+    [pushHistoryMarker]
   );
 
   const closeDestinationSheet = useCallback(() => {
@@ -2432,6 +2533,126 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [tdAuth, channels, tgConfig.botToken, linkConfig]
   );
 
+  // Background & Foreground transfer coordination (Android Foreground Service + Web PWA Sync)
+  const transferCancelledRef = useRef(false);
+  const activeFgTransferCountRef = useRef(0);
+  const lastFgNotifyAtRef = useRef(0);
+  const fgTransferMetaRef = useRef<{
+    mode: 'backup' | 'upload' | 'download';
+    title: string;
+    subtitle: string;
+  }>({ mode: 'upload', title: 'Nexora Cloud', subtitle: 'Menyiapkan transfer...' });
+
+  const beginForegroundTransfer = useCallback(
+    (mode: 'backup' | 'upload' | 'download', title: string, subtitle: string) => {
+      if (activeFgTransferCountRef.current === 0) {
+        transferCancelledRef.current = false;
+      }
+      activeFgTransferCountRef.current += 1;
+      fgTransferMetaRef.current = { mode, title, subtitle };
+      if (isNativeAndroid()) {
+        if (activeFgTransferCountRef.current === 1) {
+          void deviceRequestNotifPermission().catch(() => undefined);
+        }
+        void deviceStartTransferService({
+          mode,
+          title,
+          subtitle,
+          progress: 0,
+          indeterminate: true,
+        }).catch(() => undefined);
+      } else {
+        void requestWebNotificationPermission().catch(() => undefined);
+      }
+    },
+    []
+  );
+
+  const progressForegroundTransfer = useCallback(
+    (
+      mode: 'backup' | 'upload' | 'download',
+      title: string,
+      subtitle: string,
+      progressPct?: number,
+      indeterminate = false,
+      force = false
+    ) => {
+      fgTransferMetaRef.current = { mode, title, subtitle };
+      if (!isNativeAndroid()) return;
+      const now = Date.now();
+      if (!force && now - lastFgNotifyAtRef.current < 350 && (progressPct ?? 0) < 100) {
+        return;
+      }
+      lastFgNotifyAtRef.current = now;
+      void deviceUpdateTransferService({
+        mode,
+        title,
+        subtitle,
+        progress: progressPct,
+        indeterminate,
+      }).catch(() => undefined);
+    },
+    []
+  );
+
+  const endForegroundTransfer = useCallback(() => {
+    activeFgTransferCountRef.current = Math.max(0, activeFgTransferCountRef.current - 1);
+    if (activeFgTransferCountRef.current === 0 && isNativeAndroid()) {
+      void deviceStopTransferService().catch(() => undefined);
+    }
+  }, []);
+
+  const buildBgSyncJob = useCallback(
+    (params: {
+      id: string;
+      itemId: string;
+      kind: 'upload' | 'download';
+      targetSource: NxSource;
+      fileName: string;
+      mime: string;
+      folder: string;
+      sizeBytes: number;
+      chatId?: number;
+      remoteId?: string;
+      downloadUrl?: string;
+    }): BgSyncTransferJob | null => {
+      if (params.targetSource === 'mixed' || params.targetSource === 'lokal') return null;
+      const cleanFolder = params.folder.replace(/^\/+|\/+$/g, '');
+      const now = Date.now();
+      return {
+        id: params.id,
+        itemId: params.itemId,
+        kind: params.kind,
+        targetSource: params.targetSource,
+        fileName: params.fileName,
+        mime: params.mime,
+        folder: cleanFolder,
+        sizeBytes: params.sizeBytes,
+        accessToken: linkConfig.googleAccessToken.trim() || undefined,
+        githubRepo: linkConfig.githubRepo.trim() || undefined,
+        githubBranch: linkConfig.githubBranch.trim() || 'main',
+        githubToken: linkConfig.githubToken.trim() || undefined,
+        githubApiBase: linkConfig.githubApiBase || 'https://api.github.com',
+        githubPath: `${cleanFolder || 'Nexora'}/${params.fileName}`,
+        downloadUrl: params.downloadUrl,
+        remoteId: params.remoteId,
+        botToken: tgConfig.botToken.trim() || undefined,
+        chatId: params.chatId,
+        status: 'queued',
+        createdAt: now,
+        updatedAt: now,
+      };
+    },
+    [
+      linkConfig.googleAccessToken,
+      linkConfig.githubRepo,
+      linkConfig.githubBranch,
+      linkConfig.githubToken,
+      linkConfig.githubApiBase,
+      tgConfig.botToken,
+    ]
+  );
+
   const uploadFiles = useCallback(
     async (
       files: File[],
@@ -2442,174 +2663,246 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!files.length) return;
       const maxBytes = settings.maxUploadMb * 1024 * 1024;
       let okCount = 0;
-      for (const file of files) {
-        if (file.size > maxBytes) {
-          showToast(`${file.name} melebihi batas unggah ${settings.maxUploadMb} MB.`);
-          addLog('WARN', `Upload rejected (size limit): ${file.name}`);
-          continue;
-        }
-        const transferId = generateId('tx');
-        const now = Date.now();
-        const takenAtMs = file.lastModified && file.lastModified > 0 ? file.lastModified : now;
-        const resolvedFolder =
-          useArchivePattern && !folder
-            ? buildArchiveFolder(settings.archivePattern, now)
-            : folder.replace(/^\/+|\/+$/g, '');
+      const isCloudBatch = source !== 'lokal';
+      if (isCloudBatch) {
+        beginForegroundTransfer(
+          'upload',
+          `Mengunggah ke ${sourceLabel(source)}`,
+          `0 / ${files.length} berkas`
+        );
+      }
 
-        const newTx: TransferRecord = {
-          id: transferId,
-          direction: 'upload',
-          fileName: file.name,
-          source,
-          target: resolvedFolder || 'Root',
-          sizeBytes: file.size,
-          transferredBytes: 0,
-          status: 'Berjalan',
-          createdAt: now,
-          updatedAt: now,
-        };
-        setTransfers((prev) => [newTx, ...prev]);
+      try {
+        for (let idx = 0; idx < files.length; idx++) {
+          if (isCloudBatch && transferCancelledRef.current) {
+            addLog('WARN', 'Batch upload stopped by user from background notification.');
+            break;
+          }
+          const file = files[idx];
+          if (file.size > maxBytes) {
+            showToast(`${file.name} melebihi batas unggah ${settings.maxUploadMb} MB.`);
+            addLog('WARN', `Upload rejected (size limit): ${file.name}`);
+            continue;
+          }
+          const transferId = generateId('tx');
+          const now = Date.now();
+          const takenAtMs = file.lastModified && file.lastModified > 0 ? file.lastModified : now;
+          const resolvedFolder =
+            useArchivePattern && !folder
+              ? buildArchiveFolder(settings.archivePattern, now)
+              : folder.replace(/^\/+|\/+$/g, '');
 
-        const sha256 = await runSha256OffThread(file);
-        const itemId = `${source}:${generateId('f')}`;
-        await putBlob(itemId, file);
+          const newTx: TransferRecord = {
+            id: transferId,
+            direction: 'upload',
+            fileName: file.name,
+            source,
+            target: resolvedFolder || 'Root',
+            sizeBytes: file.size,
+            transferredBytes: 0,
+            status: 'Berjalan',
+            createdAt: now,
+            updatedAt: now,
+          };
+          setTransfers((prev) => [newTx, ...prev]);
 
-        const mime = file.type || inferMimeFromName(file.name);
-        const chId = source === 'tdlib' ? tdAuth.activeChatId : undefined;
-        const channelKey = deriveChannelKey({ source, channelId: chId });
-        const isCloud = source !== 'lokal';
+          const sha256 = await runSha256OffThread(file);
+          const itemId = `${source}:${generateId('f')}`;
+          await putBlob(itemId, file);
 
-        const draftItem: NxItem = {
-          id: itemId,
-          isFolder: false,
-          source,
-          name: file.name,
-          folder: source === 'lokal' ? '' : resolvedFolder,
-          sizeBytes: file.size,
-          mime,
-          dateText: formatDateTime(takenAtMs),
-          createdAtMs: now,
-          takenAtMs,
-          modifiedAtMs: file.lastModified || now,
-          backedUpAtMs: null,
-          sha256,
-          cloudId: 0,
-          localPath: `berkas/${file.name}`,
-          fileCount: 0,
-          remoteId: '',
-          remoteSha: sha256.slice(0, 16),
-          remoteExtra: '',
-          channelId: chId,
-          channelKey,
-          mediaStatus: 'pending',
-          syncStatus: isCloud ? 'uploading' : 'idle',
-          uploadProgress: isCloud ? 12 : undefined,
-          activeUploadTarget: isCloud ? sourceLabel(source) : undefined,
-          presenceState: 'local_only',
-        };
+          const mime = file.type || inferMimeFromName(file.name);
+          const chId = source === 'tdlib' ? tdAuth.activeChatId : undefined;
+          const channelKey = deriveChannelKey({ source, channelId: chId });
+          const isCloud = source !== 'lokal';
 
-        const meta = await validateAndCacheMedia(draftItem, file);
-        const baseItem: NxItem = {
-          ...draftItem,
-          mediaStatus: meta.mediaStatus,
-          detectedMime: meta.detectedMime,
-          detectedSignature: meta.detectedSignature,
-          durationSec: meta.durationSec,
-          width: meta.width,
-          height: meta.height,
-        };
+          const draftItem: NxItem = {
+            id: itemId,
+            isFolder: false,
+            source,
+            name: file.name,
+            folder: source === 'lokal' ? '' : resolvedFolder,
+            sizeBytes: file.size,
+            mime,
+            dateText: formatDateTime(takenAtMs),
+            createdAtMs: now,
+            takenAtMs,
+            modifiedAtMs: file.lastModified || now,
+            backedUpAtMs: null,
+            sha256,
+            cloudId: 0,
+            localPath: `berkas/${file.name}`,
+            fileCount: 0,
+            remoteId: '',
+            remoteSha: sha256.slice(0, 16),
+            remoteExtra: '',
+            channelId: chId,
+            channelKey,
+            mediaStatus: 'pending',
+            syncStatus: isCloud ? 'uploading' : 'idle',
+            uploadProgress: isCloud ? 12 : undefined,
+            activeUploadTarget: isCloud ? sourceLabel(source) : undefined,
+            presenceState: 'local_only',
+          };
 
-        setItems((prev) => [baseItem, ...prev]);
-        setCachedList((prev) => [...prev, itemId]);
+          const meta = await validateAndCacheMedia(draftItem, file);
+          const baseItem: NxItem = {
+            ...draftItem,
+            mediaStatus: meta.mediaStatus,
+            detectedMime: meta.detectedMime,
+            detectedSignature: meta.detectedSignature,
+            durationSec: meta.durationSec,
+            width: meta.width,
+            height: meta.height,
+          };
 
-        try {
+          setItems((prev) => [baseItem, ...prev]);
+          setCachedList((prev) => [...prev, itemId]);
+
           if (isCloud) {
-            const remote = await performRealCloudUpload({
-              targetSrc: source,
-              fileName: file.name,
-              mime,
-              folder: resolvedFolder,
-              blob: file,
-              sha256,
-              sizeBytes: file.size,
-              chatId: chId,
-              transferId,
-            });
+            progressForegroundTransfer(
+              'upload',
+              `Mengunggah ke ${sourceLabel(source)} (${idx + 1}/${files.length})`,
+              file.name,
+              Math.round((idx / Math.max(1, files.length)) * 100),
+              false,
+              true
+            );
+          }
+
+          let queuedForWebBg = false;
+          try {
+            if (isCloud) {
+              if (!isNativeAndroid()) {
+                const bgJob = buildBgSyncJob({
+                  id: transferId,
+                  itemId,
+                  kind: 'upload',
+                  targetSource: source,
+                  fileName: file.name,
+                  mime,
+                  folder: resolvedFolder,
+                  sizeBytes: file.size,
+                  chatId: chId,
+                });
+                if (bgJob) {
+                  await queueWebBackgroundTransfer(bgJob).catch(() => undefined);
+                  queuedForWebBg = true;
+                }
+              }
+
+              const remote = await performRealCloudUpload({
+                targetSrc: source,
+                fileName: file.name,
+                mime,
+                folder: resolvedFolder,
+                blob: file,
+                sha256,
+                sizeBytes: file.size,
+                chatId: chId,
+                transferId,
+              });
+              if (queuedForWebBg) {
+                void completeWebBackgroundTransfer(transferId).catch(() => undefined);
+              }
+              setItems((prev) =>
+                prev.map((x) =>
+                  x.id === itemId
+                    ? {
+                        ...x,
+                        cloudId: remote.cloudId,
+                        remoteId: remote.remoteId,
+                        remoteSha: remote.remoteSha,
+                        remoteExtra: remote.remoteExtra,
+                        tdFileId: remote.tdFileId,
+                        tdMessageId: remote.tdMessageId,
+                        backedUpAtMs: Date.now(),
+                        syncStatus: 'uploaded',
+                        uploadProgress: 100,
+                        activeUploadTarget: undefined,
+                        uploadedTargets: [source],
+                        uploadedLocations: [remote.locationName],
+                        presenceState: 'both',
+                      }
+                    : x
+                )
+              );
+            }
+
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === transferId
+                  ? {
+                      ...t,
+                      transferredBytes: file.size,
+                      status: 'Selesai',
+                      updatedAt: Date.now(),
+                      itemId,
+                    }
+                  : t
+              )
+            );
+            recordActivity('upload', file.name, source, file.size, resolvedFolder);
+            addLog('OK', `Uploaded ${file.name} -> ${sourceLabel(source)} (${meta.mediaStatus})`);
+            okCount++;
+          } catch (err) {
+            const offlineTransient =
+              typeof navigator !== 'undefined' && navigator.onLine === false;
+            if (queuedForWebBg && !offlineTransient) {
+              void completeWebBackgroundTransfer(transferId).catch(() => undefined);
+            }
+            const msg = err instanceof Error ? err.message : 'Upload gagal';
             setItems((prev) =>
               prev.map((x) =>
                 x.id === itemId
                   ? {
                       ...x,
-                      cloudId: remote.cloudId,
-                      remoteId: remote.remoteId,
-                      remoteSha: remote.remoteSha,
-                      remoteExtra: remote.remoteExtra,
-                      tdFileId: remote.tdFileId,
-                      tdMessageId: remote.tdMessageId,
-                      backedUpAtMs: Date.now(),
-                      syncStatus: 'uploaded',
-                      uploadProgress: 100,
+                      syncStatus: offlineTransient && queuedForWebBg ? 'uploading' : 'failed',
+                      uploadProgress: offlineTransient && queuedForWebBg ? 15 : undefined,
                       activeUploadTarget: undefined,
-                      uploadedTargets: [source],
-                      uploadedLocations: [remote.locationName],
-                      presenceState: 'both',
+                      failedTarget: source,
+                      failedReason: msg,
                     }
                   : x
               )
             );
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === transferId
+                  ? {
+                      ...t,
+                      status: offlineTransient && queuedForWebBg ? 'Menunggu' : 'Gagal',
+                      error: msg,
+                      updatedAt: Date.now(),
+                      itemId,
+                    }
+                  : t
+              )
+            );
+            addLog('ERR', `Upload failed for ${file.name}: ${msg}`);
+            showToast(
+              offlineTransient && queuedForWebBg
+                ? `${file.name} dijadwalkan di Background Sync hingga jaringan pulih.`
+                : msg
+            );
           }
-
-          setTransfers((prev) =>
-            prev.map((t) =>
-              t.id === transferId
-                ? {
-                    ...t,
-                    transferredBytes: file.size,
-                    status: 'Selesai',
-                    updatedAt: Date.now(),
-                    itemId,
-                  }
-                : t
-            )
-          );
-          recordActivity('upload', file.name, source, file.size, resolvedFolder);
-          addLog('OK', `Uploaded ${file.name} -> ${sourceLabel(source)} (${meta.mediaStatus})`);
-          okCount++;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Upload gagal';
-          setItems((prev) =>
-            prev.map((x) =>
-              x.id === itemId
-                ? {
-                    ...x,
-                    syncStatus: 'failed',
-                    uploadProgress: undefined,
-                    activeUploadTarget: undefined,
-                    failedTarget: source,
-                    failedReason: msg,
-                  }
-                : x
-            )
-          );
-          setTransfers((prev) =>
-            prev.map((t) =>
-              t.id === transferId
-                ? { ...t, status: 'Gagal', error: msg, updatedAt: Date.now(), itemId }
-                : t
-            )
-          );
-          addLog('ERR', `Upload failed for ${file.name}: ${msg}`);
-          showToast(msg);
         }
-      }
-      if (okCount > 0) {
-        showToast(`${okCount} berkas berhasil diunggah.`);
+        if (okCount > 0) {
+          showToast(`${okCount} berkas berhasil diunggah.`);
+        }
+      } finally {
+        if (isCloudBatch) {
+          endForegroundTransfer();
+        }
       }
     },
     [
       settings.maxUploadMb,
       settings.archivePattern,
       tdAuth.activeChatId,
+      beginForegroundTransfer,
+      progressForegroundTransfer,
+      endForegroundTransfer,
+      buildBgSyncJob,
       performRealCloudUpload,
       recordActivity,
       addLog,
@@ -2945,123 +3238,190 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setFolderAutoBackupTarget(files[0].localFolder, targetSrc, chId);
       }
 
+      beginForegroundTransfer(
+        'backup',
+        `Cadangkan ke ${targetLabel}`,
+        `0 / ${files.length} berkas`
+      );
+
       let successCount = 0;
       let lastErr = '';
 
-      for (const item of files) {
-        const txId = generateId('bkp');
-        const now = Date.now();
-        setTransfers((prev) => [
-          {
-            id: txId,
-            direction: 'upload',
-            fileName: item.name,
-            source: targetSrc,
-            target: targetLabel,
-            sizeBytes: item.sizeBytes,
-            transferredBytes: 0,
-            status: 'Berjalan',
-            createdAt: now,
-            updatedAt: now,
-            itemId: item.id,
-          },
-          ...prev,
-        ]);
-
-        try {
-          const blob = await getBlob(item.id).catch(() => null);
-          if (!blob && !item.contentUri) {
-            throw new Error('Berkas sumber tidak tersedia di perangkat.');
+      try {
+        for (let idx = 0; idx < files.length; idx++) {
+          if (transferCancelledRef.current) {
+            addLog('WARN', 'Backup batch stopped by user from background notification.');
+            break;
           }
-          const remote = await performRealCloudUpload({
-            targetSrc,
-            fileName: item.name,
-            mime: item.mime || inferMimeFromName(item.name),
-            folder: dest.folder || item.localFolder || item.folder || '',
-            blob,
-            contentUri: item.contentUri,
-            sha256: item.sha256,
-            sizeBytes: item.sizeBytes,
-            chatId: chId,
-            transferId: txId,
-          });
+          const item = files[idx];
+          const txId = generateId('bkp');
+          const now = Date.now();
+          setTransfers((prev) => [
+            {
+              id: txId,
+              direction: 'upload',
+              fileName: item.name,
+              source: targetSrc,
+              target: targetLabel,
+              sizeBytes: item.sizeBytes,
+              transferredBytes: 0,
+              status: 'Berjalan',
+              createdAt: now,
+              updatedAt: now,
+              itemId: item.id,
+            },
+            ...prev,
+          ]);
 
-          const doneAt = Date.now();
-          const hasLocal = Boolean(item.localPath || item.contentUri) || item.source === 'lokal';
-          setItems((prev) =>
-            prev.map((i) => {
-              if (i.id !== item.id) return i;
-              const nextTargets = Array.from(new Set([...deriveUploadedTargets(i), targetSrc]));
-              const nextLocs = Array.from(new Set([...(i.uploadedLocations ?? []), remote.locationName]));
+          progressForegroundTransfer(
+            'backup',
+            `Cadangkan ke ${targetLabel} (${idx + 1}/${files.length})`,
+            item.name,
+            Math.round((idx / Math.max(1, files.length)) * 100),
+            false,
+            true
+          );
+
+          let queuedForWebBg = false;
+          try {
+            const blob = await getBlob(item.id).catch(() => null);
+            if (!blob && !item.contentUri) {
+              throw new Error('Berkas sumber tidak tersedia di perangkat.');
+            }
+            if (!isNativeAndroid() && blob) {
+              const bgJob = buildBgSyncJob({
+                id: txId,
+                itemId: item.id,
+                kind: 'upload',
+                targetSource: targetSrc,
+                fileName: item.name,
+                mime: item.mime || inferMimeFromName(item.name),
+                folder: dest.folder || item.localFolder || item.folder || '',
+                sizeBytes: item.sizeBytes,
+                chatId: chId,
+              });
+              if (bgJob) {
+                await queueWebBackgroundTransfer(bgJob).catch(() => undefined);
+                queuedForWebBg = true;
+              }
+            }
+
+            const remote = await performRealCloudUpload({
+              targetSrc,
+              fileName: item.name,
+              mime: item.mime || inferMimeFromName(item.name),
+              folder: dest.folder || item.localFolder || item.folder || '',
+              blob,
+              contentUri: item.contentUri,
+              sha256: item.sha256,
+              sizeBytes: item.sizeBytes,
+              chatId: chId,
+              transferId: txId,
+            });
+
+            if (queuedForWebBg) {
+              void completeWebBackgroundTransfer(txId).catch(() => undefined);
+            }
+
+            const doneAt = Date.now();
+            const hasLocal = Boolean(item.localPath || item.contentUri) || item.source === 'lokal';
+            setItems((prev) =>
+              prev.map((i) => {
+                if (i.id !== item.id) return i;
+                const nextTargets = Array.from(new Set([...deriveUploadedTargets(i), targetSrc]));
+                const nextLocs = Array.from(
+                  new Set([...(i.uploadedLocations ?? []), remote.locationName])
+                );
+                return {
+                  ...i,
+                  backedUpAtMs: doneAt,
+                  syncStatus: 'uploaded',
+                  uploadProgress: 100,
+                  activeUploadTarget: undefined,
+                  failedTarget: undefined,
+                  failedReason: undefined,
+                  uploadedTargets: nextTargets,
+                  uploadedLocations: nextLocs,
+                  presenceState: hasLocal ? 'both' : 'cloud_only',
+                  channelId: chId ?? i.channelId,
+                  cloudId: remote.cloudId || i.cloudId,
+                  remoteId: remote.remoteId || i.remoteId,
+                  remoteSha: remote.remoteSha || i.remoteSha,
+                  remoteExtra: remote.remoteExtra || i.remoteExtra,
+                  tdFileId: remote.tdFileId ?? i.tdFileId,
+                  tdMessageId: remote.tdMessageId ?? i.tdMessageId,
+                };
+              })
+            );
+            setViewerItem((prev) => {
+              if (!prev || prev.id !== item.id) return prev;
+              const nextTargets = Array.from(new Set([...deriveUploadedTargets(prev), targetSrc]));
               return {
-                ...i,
+                ...prev,
                 backedUpAtMs: doneAt,
                 syncStatus: 'uploaded',
                 uploadProgress: 100,
-                activeUploadTarget: undefined,
-                failedTarget: undefined,
-                failedReason: undefined,
                 uploadedTargets: nextTargets,
-                uploadedLocations: nextLocs,
                 presenceState: hasLocal ? 'both' : 'cloud_only',
-                channelId: chId ?? i.channelId,
-                cloudId: remote.cloudId || i.cloudId,
-                remoteId: remote.remoteId || i.remoteId,
-                remoteSha: remote.remoteSha || i.remoteSha,
-                remoteExtra: remote.remoteExtra || i.remoteExtra,
-                tdFileId: remote.tdFileId ?? i.tdFileId,
-                tdMessageId: remote.tdMessageId ?? i.tdMessageId,
+                tdFileId: remote.tdFileId ?? prev.tdFileId,
+                tdMessageId: remote.tdMessageId ?? prev.tdMessageId,
               };
-            })
-          );
-          setViewerItem((prev) => {
-            if (!prev || prev.id !== item.id) return prev;
-            const nextTargets = Array.from(new Set([...deriveUploadedTargets(prev), targetSrc]));
-            return {
-              ...prev,
-              backedUpAtMs: doneAt,
-              syncStatus: 'uploaded',
-              uploadProgress: 100,
-              uploadedTargets: nextTargets,
-              presenceState: hasLocal ? 'both' : 'cloud_only',
-              tdFileId: remote.tdFileId ?? prev.tdFileId,
-              tdMessageId: remote.tdMessageId ?? prev.tdMessageId,
-            };
-          });
-          setTransfers((prev) =>
-            prev.map((t) =>
-              t.id === txId
-                ? { ...t, transferredBytes: item.sizeBytes, status: 'Selesai', updatedAt: doneAt }
-                : t
-            )
-          );
-          recordActivity('backup', item.name, targetSrc, item.sizeBytes, dest.folder || remote.locationName);
-          addLog('OK', `Backed up ${item.name} -> ${remote.locationName}`);
-          successCount++;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Gagal mencadangkan berkas.';
-          lastErr = msg;
-          setItems((prev) =>
-            prev.map((i) =>
-              i.id === item.id
-                ? {
-                    ...i,
-                    syncStatus: 'failed',
-                    uploadProgress: undefined,
-                    activeUploadTarget: undefined,
-                    failedTarget: targetSrc,
-                    failedReason: msg,
-                  }
-                : i
-            )
-          );
-          setTransfers((prev) =>
-            prev.map((t) =>
-              t.id === txId ? { ...t, status: 'Gagal', error: msg, updatedAt: Date.now() } : t
-            )
-          );
-          addLog('ERR', `Backup failed for ${item.name} (${targetLabel}): ${msg}`);
+            });
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === txId
+                  ? { ...t, transferredBytes: item.sizeBytes, status: 'Selesai', updatedAt: doneAt }
+                  : t
+              )
+            );
+            recordActivity(
+              'backup',
+              item.name,
+              targetSrc,
+              item.sizeBytes,
+              dest.folder || remote.locationName
+            );
+            addLog('OK', `Backed up ${item.name} -> ${remote.locationName}`);
+            successCount++;
+          } catch (err) {
+            const offlineTransient =
+              typeof navigator !== 'undefined' && navigator.onLine === false;
+            if (queuedForWebBg && !offlineTransient) {
+              void completeWebBackgroundTransfer(txId).catch(() => undefined);
+            }
+            const msg = err instanceof Error ? err.message : 'Gagal mencadangkan berkas.';
+            lastErr = msg;
+            setItems((prev) =>
+              prev.map((i) =>
+                i.id === item.id
+                  ? {
+                      ...i,
+                      syncStatus: offlineTransient && queuedForWebBg ? 'uploading' : 'failed',
+                      uploadProgress: offlineTransient && queuedForWebBg ? 15 : undefined,
+                      activeUploadTarget: undefined,
+                      failedTarget: targetSrc,
+                      failedReason: msg,
+                    }
+                  : i
+              )
+            );
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === txId
+                  ? {
+                      ...t,
+                      status: offlineTransient && queuedForWebBg ? 'Menunggu' : 'Gagal',
+                      error: msg,
+                      updatedAt: Date.now(),
+                    }
+                  : t
+              )
+            );
+            addLog('ERR', `Backup failed for ${item.name} (${targetLabel}): ${msg}`);
+          }
         }
+      } finally {
+        endForegroundTransfer();
       }
 
       setBatchMode(false);
@@ -3074,6 +3434,10 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [
       expandFolderItems,
       tdAuth.activeChatId,
+      beginForegroundTransfer,
+      progressForegroundTransfer,
+      endForegroundTransfer,
+      buildBgSyncJob,
       performRealCloudUpload,
       setFolderAutoBackupTarget,
       recordActivity,
@@ -3145,180 +3509,250 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const maxBytes = settings.maxUploadMb * 1024 * 1024;
       let okCount = 0;
-      for (const file of files) {
-        if (file.size > maxBytes) {
-          showToast(`${file.name} melebihi batas unggah ${settings.maxUploadMb} MB.`);
-          addLog('WARN', `Upload rejected (size limit): ${file.name}`);
-          continue;
-        }
-        const transferId = generateId('tx');
-        const now = Date.now();
-        const takenAtMs = file.lastModified && file.lastModified > 0 ? file.lastModified : now;
-        const resolvedFolder =
-          dest.folder?.replace(/^\/+|\/+$/g, '') || buildArchiveFolder(settings.archivePattern, now);
-        const destSource = dest.source;
-        const chId = destSource === 'tdlib' ? (dest.chatId ?? tdAuth.activeChatId) : undefined;
-        const channelKey = deriveChannelKey({ source: destSource, channelId: chId });
-        const targetLabel =
-          destSource === 'tdlib'
-            ? channels.find((c) => c.chatId === chId)?.title ?? tdAuth.activeChatTitle
-            : sourceLabel(destSource);
+      const hasAutoRule =
+        dest.source !== 'lokal' ||
+        autoBackupRules.some((r) => r.folderName === localFolderName && r.enabled);
+      if (hasAutoRule) {
+        beginForegroundTransfer(
+          'upload',
+          `Unggah & Cadangkan (${sourceLabel(dest.source)})`,
+          `0 / ${files.length} berkas`
+        );
+      }
 
-        setTransfers((prev) => [
-          {
-            id: transferId,
-            direction: 'upload',
-            fileName: file.name,
-            source: destSource,
-            target: targetLabel,
-            sizeBytes: file.size,
-            transferredBytes: 0,
-            status: 'Berjalan',
-            createdAt: now,
-            updatedAt: now,
-          },
-          ...prev,
-        ]);
+      try {
+        for (let idx = 0; idx < files.length; idx++) {
+          if (hasAutoRule && transferCancelledRef.current) {
+            addLog('WARN', 'Upload to destination stopped by user from notification.');
+            break;
+          }
+          const file = files[idx];
+          if (file.size > maxBytes) {
+            showToast(`${file.name} melebihi batas unggah ${settings.maxUploadMb} MB.`);
+            addLog('WARN', `Upload rejected (size limit): ${file.name}`);
+            continue;
+          }
+          const transferId = generateId('tx');
+          const now = Date.now();
+          const resolvedFolder =
+            dest.folder?.replace(/^\/+|\/+$/g, '') || buildArchiveFolder(settings.archivePattern, now);
+          const destSource = dest.source;
+          const chId = destSource === 'tdlib' ? (dest.chatId ?? tdAuth.activeChatId) : undefined;
+          const channelKey = deriveChannelKey({ source: destSource, channelId: chId });
+          const targetLabel =
+            destSource === 'tdlib'
+              ? channels.find((c) => c.chatId === chId)?.title ?? tdAuth.activeChatTitle
+              : sourceLabel(destSource);
 
-        const sha256 = await runSha256OffThread(file);
-        const itemId = `${destSource}:${generateId('f')}`;
-        await putBlob(itemId, file);
-        const mime = file.type || inferMimeFromName(file.name);
-
-        const isCloud = destSource !== 'lokal';
-        const autoRule = autoBackupRules.find((r) => r.folderName === localFolderName && r.enabled);
-        const targetCloud = isCloud ? destSource : autoRule?.defaultTarget;
-
-        const draftItem: NxItem = {
-          id: itemId,
-          isFolder: false,
-          source: destSource,
-          name: file.name,
-          folder: destSource === 'lokal' ? localFolderName : resolvedFolder,
-          localFolder: localFolderName,
-          sizeBytes: file.size,
-          mime,
-          dateText: formatDateTime(takenAtMs),
-          createdAtMs: now,
-          takenAtMs,
-          modifiedAtMs: file.lastModified || now,
-          backedUpAtMs: null,
-          sha256,
-          cloudId: 0,
-          localPath: `${localFolderName}/${file.name}`,
-          fileCount: 0,
-          remoteId: '',
-          remoteSha: sha256.slice(0, 16),
-          remoteExtra: '',
-          channelId: chId,
-          channelKey,
-          mediaStatus: 'pending',
-          syncStatus: targetCloud ? 'uploading' : 'idle',
-          uploadProgress: targetCloud ? 10 : undefined,
-          activeUploadTarget: targetCloud ? sourceLabel(targetCloud) : undefined,
-          uploadedTargets: [],
-          uploadedLocations: [],
-          presenceState: 'local_only',
-        };
-
-        const meta = await validateAndCacheMedia(draftItem, file);
-        const finalItem: NxItem = {
-          ...draftItem,
-          mediaStatus: meta.mediaStatus,
-          detectedMime: meta.detectedMime,
-          detectedSignature: meta.detectedSignature,
-          durationSec: meta.durationSec,
-          width: meta.width,
-          height: meta.height,
-        };
-
-        setItems((prev) => [finalItem, ...prev]);
-        setCachedList((prev) => [...prev, itemId]);
-
-        try {
-          if (targetCloud) {
-            const remote = await performRealCloudUpload({
-              targetSrc: targetCloud,
+          setTransfers((prev) => [
+            {
+              id: transferId,
+              direction: 'upload',
               fileName: file.name,
-              mime,
-              folder: resolvedFolder,
-              blob: file,
-              sha256,
+              source: destSource,
+              target: targetLabel,
               sizeBytes: file.size,
-              chatId: chId,
-              transferId,
-            });
+              transferredBytes: 0,
+              status: 'Berjalan',
+              createdAt: now,
+              updatedAt: now,
+            },
+            ...prev,
+          ]);
+
+          const sha256 = await runSha256OffThread(file);
+          const itemId = `${destSource}:${generateId('f')}`;
+          await putBlob(itemId, file);
+          const mime = file.type || inferMimeFromName(file.name);
+
+          const isCloud = destSource !== 'lokal';
+          const autoRule = autoBackupRules.find((r) => r.folderName === localFolderName && r.enabled);
+          const targetCloud = isCloud ? destSource : autoRule?.defaultTarget;
+          const takenAtMs = file.lastModified && file.lastModified > 0 ? file.lastModified : now;
+
+          const draftItem: NxItem = {
+            id: itemId,
+            isFolder: false,
+            source: destSource,
+            name: file.name,
+            folder: destSource === 'lokal' ? localFolderName : resolvedFolder,
+            localFolder: localFolderName,
+            sizeBytes: file.size,
+            mime,
+            dateText: formatDateTime(takenAtMs),
+            createdAtMs: now,
+            takenAtMs,
+            modifiedAtMs: file.lastModified || now,
+            backedUpAtMs: null,
+            sha256,
+            cloudId: 0,
+            localPath: `${localFolderName}/${file.name}`,
+            fileCount: 0,
+            remoteId: '',
+            remoteSha: sha256.slice(0, 16),
+            remoteExtra: '',
+            channelId: chId,
+            channelKey,
+            mediaStatus: 'pending',
+            syncStatus: targetCloud ? 'uploading' : 'idle',
+            uploadProgress: targetCloud ? 10 : undefined,
+            activeUploadTarget: targetCloud ? sourceLabel(targetCloud) : undefined,
+            uploadedTargets: [],
+            uploadedLocations: [],
+            presenceState: 'local_only',
+          };
+
+          const meta = await validateAndCacheMedia(draftItem, file);
+          const finalItem: NxItem = {
+            ...draftItem,
+            mediaStatus: meta.mediaStatus,
+            detectedMime: meta.detectedMime,
+            detectedSignature: meta.detectedSignature,
+            durationSec: meta.durationSec,
+            width: meta.width,
+            height: meta.height,
+          };
+
+          setItems((prev) => [finalItem, ...prev]);
+          setCachedList((prev) => [...prev, itemId]);
+
+          if (targetCloud) {
+            progressForegroundTransfer(
+              'upload',
+              `Mengunggah ke ${targetLabel} (${idx + 1}/${files.length})`,
+              file.name,
+              Math.round((idx / Math.max(1, files.length)) * 100),
+              false,
+              true
+            );
+          }
+
+          let queuedForWebBg = false;
+          try {
+            if (targetCloud) {
+              if (!isNativeAndroid()) {
+                const bgJob = buildBgSyncJob({
+                  id: transferId,
+                  itemId,
+                  kind: 'upload',
+                  targetSource: targetCloud,
+                  fileName: file.name,
+                  mime,
+                  folder: resolvedFolder,
+                  sizeBytes: file.size,
+                  chatId: chId,
+                });
+                if (bgJob) {
+                  await queueWebBackgroundTransfer(bgJob).catch(() => undefined);
+                  queuedForWebBg = true;
+                }
+              }
+
+              const remote = await performRealCloudUpload({
+                targetSrc: targetCloud,
+                fileName: file.name,
+                mime,
+                folder: resolvedFolder,
+                blob: file,
+                sha256,
+                sizeBytes: file.size,
+                chatId: chId,
+                transferId,
+              });
+              if (queuedForWebBg) {
+                void completeWebBackgroundTransfer(transferId).catch(() => undefined);
+              }
+              setItems((prev) =>
+                prev.map((x) =>
+                  x.id === itemId
+                    ? {
+                        ...x,
+                        cloudId: remote.cloudId || x.cloudId,
+                        remoteId: remote.remoteId || x.remoteId,
+                        remoteSha: remote.remoteSha || x.remoteSha,
+                        remoteExtra: remote.remoteExtra || x.remoteExtra,
+                        tdFileId: remote.tdFileId,
+                        tdMessageId: remote.tdMessageId,
+                        backedUpAtMs: Date.now(),
+                        syncStatus: 'uploaded',
+                        uploadProgress: 100,
+                        activeUploadTarget: undefined,
+                        uploadedTargets: Array.from(new Set([...(x.uploadedTargets ?? []), targetCloud])),
+                        uploadedLocations: Array.from(
+                          new Set([...(x.uploadedLocations ?? []), remote.locationName])
+                        ),
+                        presenceState: 'both',
+                      }
+                    : x
+                )
+              );
+            }
+
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === transferId
+                  ? {
+                      ...t,
+                      transferredBytes: file.size,
+                      status: 'Selesai',
+                      updatedAt: Date.now(),
+                      itemId,
+                    }
+                  : t
+              )
+            );
+            recordActivity('upload', file.name, destSource, file.size, targetLabel);
+            addLog('OK', `Uploaded ${file.name} -> ${targetLabel} (${meta.mediaStatus})`);
+            okCount++;
+          } catch (err) {
+            const offlineTransient =
+              typeof navigator !== 'undefined' && navigator.onLine === false;
+            if (queuedForWebBg && !offlineTransient) {
+              void completeWebBackgroundTransfer(transferId).catch(() => undefined);
+            }
+            const msg = err instanceof Error ? err.message : 'Unggahan cloud gagal.';
             setItems((prev) =>
               prev.map((x) =>
                 x.id === itemId
                   ? {
                       ...x,
-                      cloudId: remote.cloudId || x.cloudId,
-                      remoteId: remote.remoteId || x.remoteId,
-                      remoteSha: remote.remoteSha || x.remoteSha,
-                      remoteExtra: remote.remoteExtra || x.remoteExtra,
-                      tdFileId: remote.tdFileId,
-                      tdMessageId: remote.tdMessageId,
-                      backedUpAtMs: Date.now(),
-                      syncStatus: 'uploaded',
-                      uploadProgress: 100,
+                      syncStatus: offlineTransient && queuedForWebBg ? 'uploading' : 'failed',
+                      uploadProgress: offlineTransient && queuedForWebBg ? 15 : undefined,
                       activeUploadTarget: undefined,
-                      uploadedTargets: Array.from(new Set([...(x.uploadedTargets ?? []), targetCloud])),
-                      uploadedLocations: Array.from(
-                        new Set([...(x.uploadedLocations ?? []), remote.locationName])
-                      ),
-                      presenceState: 'both',
+                      failedTarget: targetCloud,
+                      failedReason: msg,
                     }
                   : x
               )
             );
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === transferId
+                  ? {
+                      ...t,
+                      status: offlineTransient && queuedForWebBg ? 'Menunggu' : 'Gagal',
+                      error: msg,
+                      updatedAt: Date.now(),
+                      itemId,
+                    }
+                  : t
+              )
+            );
+            addLog('ERR', `Upload failed for ${file.name}: ${msg}`);
+            showToast(
+              offlineTransient && queuedForWebBg
+                ? `${file.name} dijadwalkan di Background Sync hingga jaringan pulih.`
+                : msg
+            );
           }
-
-          setTransfers((prev) =>
-            prev.map((t) =>
-              t.id === transferId
-                ? {
-                    ...t,
-                    transferredBytes: file.size,
-                    status: 'Selesai',
-                    updatedAt: Date.now(),
-                    itemId,
-                  }
-                : t
-            )
-          );
-          recordActivity('upload', file.name, destSource, file.size, targetLabel);
-          addLog('OK', `Uploaded ${file.name} -> ${targetLabel} (${meta.mediaStatus})`);
-          okCount++;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Unggahan cloud gagal.';
-          setItems((prev) =>
-            prev.map((x) =>
-              x.id === itemId
-                ? {
-                    ...x,
-                    syncStatus: 'failed',
-                    uploadProgress: undefined,
-                    activeUploadTarget: undefined,
-                    failedTarget: targetCloud,
-                    failedReason: msg,
-                  }
-                : x
-            )
-          );
-          setTransfers((prev) =>
-            prev.map((t) =>
-              t.id === transferId
-                ? { ...t, status: 'Gagal', error: msg, updatedAt: Date.now(), itemId }
-                : t
-            )
-          );
-          addLog('ERR', `Upload failed for ${file.name}: ${msg}`);
-          showToast(msg);
         }
-      }
-      if (okCount > 0) {
-        showToast(`${okCount} berkas berhasil diunggah.`);
+        if (okCount > 0) {
+          showToast(`${okCount} berkas berhasil diunggah.`);
+        }
+      } finally {
+        if (hasAutoRule) {
+          endForegroundTransfer();
+        }
       }
     },
     [
@@ -3329,6 +3763,10 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       tdAuth.activeChatTitle,
       channels,
       autoBackupRules,
+      beginForegroundTransfer,
+      progressForegroundTransfer,
+      endForegroundTransfer,
+      buildBgSyncJob,
       performRealCloudUpload,
       recordActivity,
       addLog,
@@ -3482,6 +3920,9 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         ...prev,
       ]);
 
+      beginForegroundTransfer('download', 'Mengunduh dari Nexora Cloud', item.name);
+      let queuedForWebBg = false;
+
       try {
         if (isNativeAndroid()) {
           if (item.source === 'tdlib' && item.tdFileId) {
@@ -3521,11 +3962,31 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             showToast(`Tersimpan di Downloads/Nexora Cloud/${item.name}`);
             return;
           }
+        } else if (item.source === 'gdrive' || item.source === 'github') {
+          const bgJob = buildBgSyncJob({
+            id: txId,
+            itemId: item.id,
+            kind: 'download',
+            targetSource: item.source,
+            fileName: item.name,
+            mime: item.mime || 'application/octet-stream',
+            folder: item.folder,
+            sizeBytes: item.sizeBytes,
+            remoteId: item.remoteId,
+            downloadUrl: item.source === 'github' ? item.remoteExtra : undefined,
+          });
+          if (bgJob) {
+            await queueWebBackgroundTransfer(bgJob).catch(() => undefined);
+            queuedForWebBg = true;
+          }
         }
 
         const blob = await resolveItemBlob(item);
         if (!blob) {
           throw new Error('Konten berkas tidak tersedia untuk diunduh.');
+        }
+        if (queuedForWebBg) {
+          void completeWebBackgroundTransfer(txId).catch(() => undefined);
         }
         if (isNativeAndroid()) {
           const b64 = await blobToBase64(blob);
@@ -3549,17 +4010,43 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         recordActivity('download', item.name, item.source, item.sizeBytes, item.folder);
         addLog('OK', `Downloaded ${item.name}`);
       } catch (err) {
+        const offlineTransient =
+          typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (queuedForWebBg && !offlineTransient) {
+          void completeWebBackgroundTransfer(txId).catch(() => undefined);
+        }
         const msg = err instanceof Error ? err.message : 'Unduhan gagal.';
         setTransfers((prev) =>
           prev.map((t) =>
-            t.id === txId ? { ...t, status: 'Gagal', error: msg, updatedAt: Date.now() } : t
+            t.id === txId
+              ? {
+                  ...t,
+                  status: offlineTransient && queuedForWebBg ? 'Menunggu' : 'Gagal',
+                  error: msg,
+                  updatedAt: Date.now(),
+                }
+              : t
           )
         );
         addLog('ERR', `Download failed: ${item.name} (${msg})`);
-        showToast(msg);
+        showToast(
+          offlineTransient && queuedForWebBg
+            ? `${item.name} menunggu jaringan untuk diunduh di Background Sync.`
+            : msg
+        );
+      } finally {
+        endForegroundTransfer();
       }
     },
-    [resolveItemBlob, recordActivity, addLog, showToast]
+    [
+      beginForegroundTransfer,
+      endForegroundTransfer,
+      buildBgSyncJob,
+      resolveItemBlob,
+      recordActivity,
+      addLog,
+      showToast,
+    ]
   );
 
   const downloadBatch = useCallback(
@@ -3569,25 +4056,56 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         showToast('Tidak ada berkas untuk diunduh.');
         return;
       }
+      beginForegroundTransfer(
+        'download',
+        'Mengemas Unduhan Batch ZIP',
+        `0 / ${files.length} berkas`
+      );
       const packed: Array<{ path: string; blob: Blob }> = [];
-      for (const f of files) {
-        const b = await resolveItemBlob(f);
-        if (b) {
-          const path = f.folder ? `${f.folder}/${f.name}` : f.name;
-          packed.push({ path, blob: b });
+      try {
+        for (let idx = 0; idx < files.length; idx++) {
+          if (transferCancelledRef.current) {
+            showToast('Unduhan batch dihentikan dari notifikasi.');
+            return;
+          }
+          const f = files[idx];
+          progressForegroundTransfer(
+            'download',
+            `Mengunduh Batch (${idx + 1}/${files.length})`,
+            f.name,
+            Math.round((idx / Math.max(1, files.length)) * 100),
+            false,
+            true
+          );
+          const b = await resolveItemBlob(f);
+          if (b) {
+            const path = f.folder ? `${f.folder}/${f.name}` : f.name;
+            packed.push({ path, blob: b });
+          }
         }
+        if (!packed.length) {
+          showToast('Berkas tidak tersedia di cache lokal untuk dikemas ZIP.');
+          return;
+        }
+        const zipBlob = await createZipFromBlobs(packed);
+        triggerBrowserDownload(zipBlob, `nexora-batch-${Date.now()}.zip`);
+        recordActivity('download', `Batch (${packed.length} files)`, 'mixed', zipBlob.size, '');
+        setBatchMode(false);
+        showToast(`${packed.length} berkas diunduh sebagai arsip ZIP.`);
+      } finally {
+        endForegroundTransfer();
       }
-      if (!packed.length) {
-        showToast('Berkas tidak tersedia di cache lokal untuk dikemas ZIP.');
-        return;
-      }
-      const zipBlob = await createZipFromBlobs(packed);
-      triggerBrowserDownload(zipBlob, `nexora-batch-${Date.now()}.zip`);
-      recordActivity('download', `Batch (${packed.length} files)`, 'mixed', zipBlob.size, '');
-      setBatchMode(false);
-      showToast(`${packed.length} berkas diunduh sebagai arsip ZIP.`);
     },
-    [expandFolderItems, resolveItemBlob, recordActivity, setBatchMode, showToast]
+    [
+      expandFolderItems,
+      beginForegroundTransfer,
+      progressForegroundTransfer,
+      endForegroundTransfer,
+      resolveItemBlob,
+      recordActivity,
+      setBatchMode,
+      showToast,
+    ]
   );
 
   // Sample workspace generator demonstrating:
@@ -4732,12 +5250,13 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return false;
   }, [addLog, showToast]);
 
-  // Native Android listeners (TDLib Auth + Real Progress + Initial MediaStore scan)
+  // Native Android listeners (TDLib Auth + Real Progress + Foreground Service Cancel + MediaStore scan)
   useEffect(() => {
     if (!vaultHydrated || !isNativeAndroid()) return;
     let alive = true;
     let authHandle: { remove: () => Promise<void> } | null = null;
     let progHandle: { remove: () => Promise<void> } | null = null;
+    let cancelHandle: { remove: () => Promise<void> } | null = null;
 
     const boot = async () => {
       authHandle = await onTdAuthUpdate((status) => {
@@ -4774,6 +5293,22 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               : it
           )
         );
+        if (activeFgTransferCountRef.current > 0) {
+          progressForegroundTransfer(
+            fgTransferMetaRef.current.mode,
+            fgTransferMetaRef.current.title,
+            fgTransferMetaRef.current.subtitle,
+            Math.max(1, Math.min(99, Math.round(p.progressPct))),
+            false
+          );
+        }
+      }).catch(() => null);
+
+      cancelHandle = await onDeviceTransferCancelled(() => {
+        if (!alive) return;
+        transferCancelledRef.current = true;
+        addLog('WARN', 'Background transfer stopped from notification action.');
+        showToast('Transfer latar belakang dihentikan dari notifikasi.');
       }).catch(() => null);
 
       if (!nativeBootstrappedRef.current) {
@@ -4796,9 +5331,62 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       alive = false;
       void authHandle?.remove();
       void progHandle?.remove();
+      void cancelHandle?.remove();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [vaultHydrated]);
+
+  // Web PWA Service Worker registration & Background Sync completion listener
+  useEffect(() => {
+    if (!vaultHydrated || isNativeAndroid()) return;
+    const dispose = initWebPwaSync((msg: SwBgSyncMessage) => {
+      const doneAt = Date.now();
+      if (msg.status === 'completed') {
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.id === msg.jobId
+              ? { ...t, transferredBytes: t.sizeBytes, status: 'Selesai', updatedAt: doneAt }
+              : t
+          )
+        );
+        if (msg.kind === 'upload') {
+          setItems((prev) =>
+            prev.map((it) => {
+              if (it.id !== msg.itemId) return it;
+              const nextTargets = Array.from(
+                new Set([...deriveUploadedTargets(it), msg.targetSource])
+              );
+              return {
+                ...it,
+                backedUpAtMs: doneAt,
+                syncStatus: 'uploaded',
+                uploadProgress: 100,
+                activeUploadTarget: undefined,
+                failedTarget: undefined,
+                failedReason: undefined,
+                uploadedTargets: nextTargets,
+                presenceState: 'both',
+              };
+            })
+          );
+          addLog('OK', `Web Background Sync completed upload: ${msg.fileName}`);
+        } else {
+          addLog('OK', `Web Background Sync downloaded: ${msg.fileName}`);
+        }
+        showToast(`Sinkronisasi latar belakang selesai: ${msg.fileName}`);
+      } else {
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.id === msg.jobId
+              ? { ...t, status: 'Gagal', error: msg.errorMessage || 'Gagal sync', updatedAt: doneAt }
+              : t
+          )
+        );
+        addLog('WARN', `Web Background Sync error (${msg.fileName}): ${msg.errorMessage ?? ''}`);
+      }
+    });
+    return dispose;
+  }, [vaultHydrated, addLog, showToast]);
 
   const dismissStartupPrompt = useCallback(() => {
     setStartupPromptDismissed(true);
@@ -5058,13 +5646,163 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     showToast('Semua sesi dan token tersimpan telah diputus.');
   }, [addLog, showToast]);
 
-  const openViewer = useCallback((item: NxItem) => {
-    setViewerItem(item);
-  }, []);
+  const openViewer = useCallback(
+    (item: NxItem) => {
+      setViewerItem((prev) => {
+        if (!prev) pushHistoryMarker(`viewer:${item.id}`);
+        return item;
+      });
+    },
+    [pushHistoryMarker]
+  );
 
   const closeViewer = useCallback(() => {
     setViewerItem(null);
   }, []);
+
+  // Latest reactive navigation snapshot so global Back listener never becomes stale
+  const navStateRef = useRef({
+    tab,
+    pageStack,
+    drawerOpen,
+    viewerItem,
+    destinationSheetOpen,
+    batchMode,
+    filesFolder,
+    galleryFolder,
+  });
+  navStateRef.current = {
+    tab,
+    pageStack,
+    drawerOpen,
+    viewerItem,
+    destinationSheetOpen,
+    batchMode,
+    filesFolder,
+    galleryFolder,
+  };
+
+  const handleAppBack = useCallback((): 'HANDLED' | 'EXIT' => {
+    // 1. Custom registered modals/overlays/drill-downs sorted highest priority first
+    const handlers = Array.from(backHandlersRef.current.values()).sort(
+      (a, b) => b.priority - a.priority
+    );
+    for (const h of handlers) {
+      try {
+        if (h.fn()) return 'HANDLED';
+      } catch {
+        // continue to next layer
+      }
+    }
+
+    const s = navStateRef.current;
+
+    // 2. Destination sheet
+    if (s.destinationSheetOpen) {
+      closeDestinationSheet();
+      return 'HANDLED';
+    }
+
+    // 3. Mobile navigation drawer
+    if (s.drawerOpen) {
+      setDrawerOpenState(false);
+      return 'HANDLED';
+    }
+
+    // 4. Fullscreen media viewer
+    if (s.viewerItem) {
+      setViewerItem(null);
+      return 'HANDLED';
+    }
+
+    // 5. Batch select mode
+    if (s.batchMode) {
+      setBatchModeState(false);
+      setSelectedIds(new Set());
+      return 'HANDLED';
+    }
+
+    // 6. Nested folders inside Explorer or Gallery
+    if (s.tab === 'files' && s.filesFolder) {
+      const parent = s.filesFolder.split('/').filter(Boolean).slice(0, -1).join('/');
+      setFilesFolderState(parent);
+      return 'HANDLED';
+    }
+    if (s.tab === 'photos' && s.galleryFolder) {
+      const parent = s.galleryFolder.split('/').filter(Boolean).slice(0, -1).join('/');
+      setGalleryFolderState(parent);
+      return 'HANDLED';
+    }
+
+    // 7. Sub-pages stack (e.g., Login, Transfers, Settings subpages, Trash, Duplicates)
+    if (s.pageStack.length > 0) {
+      setPageStack((prev) => prev.slice(0, -1));
+      return 'HANDLED';
+    }
+
+    // 8. Previous tabs stack
+    if (tabHistoryRef.current.length > 0) {
+      const prevTab = tabHistoryRef.current.pop()!;
+      setTabState(prevTab);
+      if (prevTab !== 'aman') setIsSafeUnlocked(false);
+      return 'HANDLED';
+    }
+
+    // 9. Return to root Home ('photos') if currently on another tab without history
+    if (s.tab !== 'photos') {
+      setTabState('photos');
+      setIsSafeUnlocked(false);
+      return 'HANDLED';
+    }
+
+    // 10. Double-back press at root Home to prevent accidental exit
+    const now = Date.now();
+    if (now - lastExitAttemptRef.current > 2000) {
+      lastExitAttemptRef.current = now;
+      showToast('Tekan kembali sekali lagi untuk keluar.');
+      return 'HANDLED';
+    }
+    return 'EXIT';
+  }, [closeDestinationSheet, showToast]);
+
+  // Mount global Android hardware back hook + Browser History API popstate guard
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const win = window as unknown as {
+      __nexoraHandleBack?: () => 'HANDLED' | 'EXIT';
+    };
+    win.__nexoraHandleBack = handleAppBack;
+
+    try {
+      window.history.replaceState({ nxRoot: true }, '');
+      window.history.pushState({ nxGuard: 1 }, '');
+    } catch {
+      // ignore
+    }
+
+    const onPopState = () => {
+      if (suppressPopStateRef.current) {
+        suppressPopStateRef.current = false;
+        return;
+      }
+      const res = handleAppBack();
+      if (res === 'HANDLED') {
+        try {
+          window.history.pushState({ nxDepth: ++navDepthRef.current, nxGuard: true }, '');
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      if (win.__nexoraHandleBack === handleAppBack) {
+        delete win.__nexoraHandleBack;
+      }
+    };
+  }, [handleAppBack]);
 
   const value: NexoraContextValue = {
     tab,
@@ -5076,6 +5814,7 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     closeAllPages,
     drawerOpen,
     setDrawerOpen,
+    registerBackHandler,
     toast,
     showToast,
     galleryScope,

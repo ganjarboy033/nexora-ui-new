@@ -5,6 +5,7 @@ import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -39,6 +40,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -49,9 +51,28 @@ import java.util.concurrent.Executors;
 public class NexoraDevicePlugin extends Plugin {
 
     public static final int REQ_MEDIA_PERMS = 9102;
+    public static final int REQ_NOTIF_PERMS = 9103;
+    private static volatile WeakReference<NexoraDevicePlugin> activeInstance = new WeakReference<>(null);
+
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Object permLock = new Object();
     private volatile PluginCall pendingPermCall = null;
+    private volatile PluginCall pendingNotifCall = null;
+
+    @Override
+    public void load() {
+        super.load();
+        activeInstance = new WeakReference<>(this);
+    }
+
+    public static void notifyTransferCancelledFromService() {
+        NexoraDevicePlugin instance = activeInstance.get();
+        if (instance != null) {
+            JSObject payload = new JSObject();
+            payload.put("reason", "notification_stop");
+            instance.notifyListeners("transferCancelled", payload, true);
+        }
+    }
 
     private boolean hasMediaAccess() {
         Context ctx = getContext();
@@ -700,5 +721,118 @@ public class NexoraDevicePlugin extends Plugin {
                 call.resolve(res);
             }
         });
+    }
+
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            JSObject res = new JSObject();
+            res.put("granted", true);
+            call.resolve(res);
+            return;
+        }
+        Context ctx = getContext();
+        AppCompatActivity act = getActivity();
+        if (ctx != null && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            JSObject res = new JSObject();
+            res.put("granted", true);
+            call.resolve(res);
+            return;
+        }
+        if (act == null || act.isFinishing() || act.isDestroyed()) {
+            JSObject res = new JSObject();
+            res.put("granted", false);
+            call.resolve(res);
+            return;
+        }
+        synchronized (permLock) {
+            if (pendingNotifCall != null) {
+                JSObject stale = new JSObject();
+                stale.put("granted", false);
+                pendingNotifCall.resolve(stale);
+            }
+            pendingNotifCall = call;
+        }
+        act.runOnUiThread(() -> {
+            try {
+                ActivityCompat.requestPermissions(act, new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF_PERMS);
+            } catch (Throwable t) {
+                onNotificationPermissionResult();
+            }
+        });
+    }
+
+    public void onNotificationPermissionResult() {
+        PluginCall active;
+        synchronized (permLock) {
+            active = pendingNotifCall;
+            pendingNotifCall = null;
+        }
+        if (active != null) {
+            boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+                    || (getContext() != null && ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED);
+            JSObject res = new JSObject();
+            res.put("granted", granted);
+            active.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void startTransferForegroundService(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.resolve(new JSObject().put("started", false));
+            return;
+        }
+        Intent intent = new Intent(ctx, NexoraTransferForegroundService.class);
+        intent.setAction(NexoraTransferForegroundService.ACTION_START);
+        intent.putExtra(NexoraTransferForegroundService.EXTRA_TITLE, call.getString("title", "Nexora Cloud"));
+        intent.putExtra(NexoraTransferForegroundService.EXTRA_SUBTITLE, call.getString("subtitle", "Memproses transfer..."));
+        intent.putExtra(NexoraTransferForegroundService.EXTRA_PROGRESS, call.getInt("progress", 0));
+        intent.putExtra(NexoraTransferForegroundService.EXTRA_INDETERMINATE, Boolean.TRUE.equals(call.getBoolean("indeterminate", false)));
+        intent.putExtra(NexoraTransferForegroundService.EXTRA_MODE, call.getString("mode", "backup"));
+        try {
+            ContextCompat.startForegroundService(ctx, intent);
+            call.resolve(new JSObject().put("started", true));
+        } catch (Throwable t) {
+            call.resolve(new JSObject().put("started", false).put("error", t.getMessage()));
+        }
+    }
+
+    @PluginMethod
+    public void updateTransferForegroundService(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.resolve();
+            return;
+        }
+        Intent intent = new Intent(ctx, NexoraTransferForegroundService.class);
+        intent.setAction(NexoraTransferForegroundService.ACTION_UPDATE);
+        intent.putExtra(NexoraTransferForegroundService.EXTRA_TITLE, call.getString("title", "Nexora Cloud"));
+        intent.putExtra(NexoraTransferForegroundService.EXTRA_SUBTITLE, call.getString("subtitle", "Memproses transfer..."));
+        intent.putExtra(NexoraTransferForegroundService.EXTRA_PROGRESS, call.getInt("progress", 0));
+        intent.putExtra(NexoraTransferForegroundService.EXTRA_INDETERMINATE, Boolean.TRUE.equals(call.getBoolean("indeterminate", false)));
+        intent.putExtra(NexoraTransferForegroundService.EXTRA_MODE, call.getString("mode", "backup"));
+        try {
+            ctx.startService(intent);
+        } catch (Throwable ignored) {}
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void stopTransferForegroundService(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx != null) {
+            Intent intent = new Intent(ctx, NexoraTransferForegroundService.class);
+            intent.setAction(NexoraTransferForegroundService.ACTION_STOP);
+            try {
+                ctx.startService(intent);
+            } catch (Throwable ignored) {
+                try {
+                    ctx.stopService(new Intent(ctx, NexoraTransferForegroundService.class));
+                } catch (Throwable ignored2) {}
+            }
+        }
+        call.resolve();
     }
 }

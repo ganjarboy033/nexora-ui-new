@@ -20,6 +20,7 @@ import { SharingCloudView } from './components/SharingCloudView';
 import { Sidebar } from './components/Sidebar';
 import { SubPageHost } from './components/SubPageHost';
 import { TopBar } from './components/TopBar';
+import { OfflineIndicator } from './components/PwaControls';
 import { ViewerOverlay } from './components/ViewerOverlay';
 import { NexoraProvider, useNexora } from './state/NexoraContext';
 import { loadCustomWallpaper } from './utils/nexoraStorage';
@@ -34,6 +35,7 @@ const NexoraShell: React.FC = () => {
     settings,
     updateSettings,
     openDestinationSheet,
+    registerBackHandler,
     vaultHydrated,
     startupPromptDismissed,
     dismissStartupPrompt,
@@ -42,6 +44,16 @@ const NexoraShell: React.FC = () => {
 
   const [modal, setModal] = useState<ModalState>({ type: 'none' });
   const [customWallpaperUrl, setCustomWallpaperUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    return registerBackHandler('app_action_modal', 100, () => {
+      if (modal.type !== 'none') {
+        setModal({ type: 'none' });
+        return true;
+      }
+      return false;
+    });
+  }, [registerBackHandler, modal.type]);
 
   useEffect(() => {
     let active = true;
@@ -357,6 +369,9 @@ const NexoraShell: React.FC = () => {
 
       {/* Context Sheets & Dialogs */}
       <ActionModals modal={modal} setModal={setModal} />
+
+      {/* Offline Status Indicator */}
+      <OfflineIndicator />
 
       {/* Toast Host */}
       {toast && (

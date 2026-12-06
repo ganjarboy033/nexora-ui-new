@@ -19,6 +19,7 @@ import {
   inferKind,
   sourceLabel,
 } from '../utils/theme';
+import { useLongPressPreview } from '../utils/useLongPressPreview';
 import { CardStatusOverlay, DisguisedArchiveBox } from './BrandLogos';
 import { KindIcon, useValidatedThumbnail } from './FileIcon';
 
@@ -39,6 +40,7 @@ const SearchResultCard: React.FC<{
 }> = ({ item, showThumbs, showBadges, showTimeOverlay, onOpen }) => {
   const { updateItemMediaMeta } = useNexora();
   const thumb = useValidatedThumbnail(item, showThumbs, updateItemMediaMeta);
+  const { handlers: longPressHandlers, consumeLongPress } = useLongPressPreview(onOpen);
   const kind = inferKind(item.mime, item.name);
   const ts = item.takenAtMs ?? item.createdAtMs;
   const isMedia =
@@ -55,7 +57,11 @@ const SearchResultCard: React.FC<{
 
   return (
     <div
-      onClick={onOpen}
+      {...longPressHandlers}
+      onClick={() => {
+        if (consumeLongPress()) return;
+        onOpen();
+      }}
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {

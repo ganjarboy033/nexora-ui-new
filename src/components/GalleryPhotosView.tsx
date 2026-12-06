@@ -52,6 +52,7 @@ import {
   GooglePhotosLogoSvg,
 } from './BrandLogos';
 import { KindIcon, useValidatedThumbnail } from './FileIcon';
+import { useLongPressPreview } from '../utils/useLongPressPreview';
 
 interface GalleryPhotosViewProps {
   onOpenMenu: (item: NxItem) => void;
@@ -259,6 +260,7 @@ const PhotoTile: React.FC<{
 }) => {
   const { updateItemMediaMeta } = useNexora();
   const thumb = useValidatedThumbnail(item, showThumbs, updateItemMediaMeta);
+  const { handlers: longPressHandlers, consumeLongPress } = useLongPressPreview(onOpenViewer);
   const kind = inferKind(item.mime, item.name);
   const tsMs = item.takenAtMs ?? item.createdAtMs;
   const isVerifiedMedia =
@@ -297,7 +299,12 @@ const PhotoTile: React.FC<{
       role="button"
       tabIndex={0}
       style={justifiedStyle}
-      onClick={() => (batchMode ? onToggleSelect() : onOpenViewer())}
+      {...longPressHandlers}
+      onClick={() => {
+        if (consumeLongPress()) return;
+        if (batchMode) onToggleSelect();
+        else onOpenViewer();
+      }}
       onKeyDown={(e) => {
         if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
           e.preventDefault();
@@ -467,6 +474,7 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
     loading,
     nativeAndroid,
     scanDeviceMediaNow,
+    registerBackHandler,
   } = useNexora();
 
   const [renderLimit, setRenderLimit] = useState(24);
@@ -482,6 +490,27 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
 
   const sectionRefs = useRef<Record<string, HTMLElement | null>>({});
   const scrubberRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const unregPicker = registerBackHandler('gallery_album_picker', 92, () => {
+      if (albumPickerOpen) {
+        setAlbumPickerOpen(false);
+        return true;
+      }
+      return false;
+    });
+    const unregAlbum = registerBackHandler('gallery_active_album', 70, () => {
+      if (activeAlbumId !== null) {
+        setActiveAlbumId(null);
+        return true;
+      }
+      return false;
+    });
+    return () => {
+      unregPicker();
+      unregAlbum();
+    };
+  }, [registerBackHandler, albumPickerOpen, activeAlbumId]);
 
   // Source Scope Tabs (Preserves Galeri Lokal & Galeri Cloud & Cloud Lainnya & Semua)
   const scopeTabs: Array<{ id: GalleryScope; label: string }> = [
@@ -1211,7 +1240,10 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
       {/* Multi-Select Batch Action Strip */}
       {batchMode && !showingAlbumDirectory && (
         <div className="p-3 rounded-2xl bg-[var(--nx-primary)] text-white flex flex-wrap items-center justify-between gap-2 shadow-sm">
-          <span className="text-xs font-bold tabular-nums">{selectedItems.length} item dipilih</span>
+          <div className="flex flex-col">
+            <span className="text-xs font-bold tabular-nums">{selectedItems.length} item dipilih</span>
+            <span className="text-[10.5px] text-white/80">Tekan lama item untuk pratinjau</span>
+          </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"

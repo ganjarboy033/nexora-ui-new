@@ -2,12 +2,38 @@ import JSZip from 'jszip';
 import { ChannelIndexRecord, MediaValidationStatus } from '../types/nexora';
 
 const DB_NAME = 'nexora_cloud_v2';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_BLOBS = 'blobs';
 const STORE_THUMBS = 'thumbnails';
 const STORE_INDEXES = 'channel_indexes';
 const STORE_CRYPTO_KEYS = 'crypto_keys';
 const STORE_VAULT = 'secure_vault';
+const STORE_BG_SYNC_QUEUE = 'bg_sync_queue';
+
+export interface BgSyncTransferJob {
+  id: string;
+  itemId: string;
+  kind: 'upload' | 'download';
+  targetSource: 'gdrive' | 'gphotos' | 'github' | 'tdlib' | 'lokal';
+  fileName: string;
+  mime: string;
+  folder: string;
+  sizeBytes: number;
+  accessToken?: string;
+  githubRepo?: string;
+  githubBranch?: string;
+  githubToken?: string;
+  githubApiBase?: string;
+  githubPath?: string;
+  downloadUrl?: string;
+  remoteId?: string;
+  botToken?: string;
+  chatId?: number;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  errorMessage?: string;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface ThumbnailCacheRecord {
   itemId: string;
@@ -43,6 +69,9 @@ function openNexoraDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_VAULT)) {
         db.createObjectStore(STORE_VAULT);
+      }
+      if (!db.objectStoreNames.contains(STORE_BG_SYNC_QUEUE)) {
+        db.createObjectStore(STORE_BG_SYNC_QUEUE, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -441,3 +470,42 @@ export function triggerBrowserDownload(blob: Blob, fileName: string): void {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
+
+// ======================================================================
+// Background Sync Queue Storage (Service Worker + Offline Persistence)
+// ======================================================================
+
+export async function enqueueBgSyncJob(job: BgSyncTransferJob): Promise<void> {
+  const db = await openNexoraDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_BG_SYNC_QUEUE, 'readwrite');
+    tx.objectStore(STORE_BG_SYNC_QUEUE).put(job);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function listBgSyncJobs(): Promise<BgSyncTransferJob[]> {
+  const db = await openNexoraDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_BG_SYNC_QUEUE, 'readonly');
+    const req = tx.objectStore(STORE_BG_SYNC_QUEUE).getAll();
+    req.onsuccess = () => resolve((req.result as BgSyncTransferJob[] | undefined) ?? []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function updateBgSyncJob(job: BgSyncTransferJob): Promise<void> {
+  await enqueueBgSyncJob(job);
+}
+
+export async function removeBgSyncJob(id: string): Promise<void> {
+  const db = await openNexoraDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_BG_SYNC_QUEUE, 'readwrite');
+    tx.objectStore(STORE_BG_SYNC_QUEUE).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+

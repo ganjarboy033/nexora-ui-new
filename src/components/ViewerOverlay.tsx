@@ -64,6 +64,10 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({ onDelete, onShowIn
     settings,
     updateItemMediaMeta,
     createShareLink,
+    batchMode,
+    selectedIds,
+    toggleSelect,
+    registerBackHandler,
     isActionBusy,
     runGuarded,
     showToast,
@@ -156,9 +160,22 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({ onDelete, onShowIn
 
   useEffect(() => {
     if (!viewerItem) return;
+    return registerBackHandler('viewer_exif_drawer', 85, () => {
+      if (exifOpen) {
+        setExifOpen(false);
+        return true;
+      }
+      return false;
+    });
+  }, [viewerItem, exifOpen, registerBackHandler]);
+
+  useEffect(() => {
+    if (!viewerItem) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeViewer();
-      else if (e.key === 'ArrowRight' && currentIndex >= 0 && currentIndex < siblings.length - 1) {
+      if (e.key === 'Escape') {
+        if (exifOpen) setExifOpen(false);
+        else closeViewer();
+      } else if (e.key === 'ArrowRight' && currentIndex >= 0 && currentIndex < siblings.length - 1) {
         openViewer(siblings[currentIndex + 1]);
       } else if (e.key === 'ArrowLeft' && currentIndex > 0) {
         openViewer(siblings[currentIndex - 1]);
@@ -166,7 +183,7 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({ onDelete, onShowIn
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [viewerItem, currentIndex, siblings, closeViewer, openViewer]);
+  }, [viewerItem, exifOpen, currentIndex, siblings, closeViewer, openViewer]);
 
   if (!viewerItem) return null;
 
@@ -311,6 +328,26 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({ onDelete, onShowIn
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {batchMode && (
+            <button
+              type="button"
+              onClick={() => toggleSelect(viewerItem.id)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-colors border ${
+                selectedIds.has(viewerItem.id)
+                  ? 'bg-[#7C4DFF] border-[#7C4DFF] text-white'
+                  : 'bg-white/12 border-white/20 text-white hover:bg-white/20'
+              }`}
+              title="Ubah status pilih item ini tanpa keluar dari mode batch"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>
+                {selectedIds.has(viewerItem.id)
+                  ? `Terpilih · ${selectedIds.size}`
+                  : `Pilih (${selectedIds.size})`}
+              </span>
+            </button>
+          )}
+
           {viewerItem.syncStatus === 'failed' ? (
             <button
               type="button"

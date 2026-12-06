@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="nxBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8B5CF6" />
+      <stop offset="55%" stop-color="#7C4DFF" />
+      <stop offset="100%" stop-color="#4C1D95" />
+    </linearGradient>
+    <linearGradient id="nxCloud" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#EDE9FE" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#nxBg)" />
+  <path
+    d="M174 344h166c41.4 0 74-31.8 74-72 0-37.3-28.4-68.1-65.1-71.6C337.1 151.3 292.9 116 240 116c-58.6 0-106.8 45.2-111.6 102.7C98.2 227 76 254.2 76 286c0 32.1 26.2 58 58 58h40z"
+    fill="url(#nxCloud)"
+  />
+  <path
+    d="M214 282v-92l84 92v-92"
+    fill="none"
+    stroke="#5B21B6"
+    stroke-width="26"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

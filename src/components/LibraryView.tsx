@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   ChevronRight,
@@ -20,8 +20,9 @@ import {
   Zap,
 } from 'lucide-react';
 import { useNexora } from '../state/NexoraContext';
-import { NxSource } from '../types/nexora';
+import { NxItem, NxSource } from '../types/nexora';
 import { formatBytes, formatDateTime, getUniqueMediaKey, shortSourceBadgeLabel } from '../utils/theme';
+import { useLongPressPreview } from '../utils/useLongPressPreview';
 import {
   GitHubLogoSvg,
   GoogleDriveLogoSvg,
@@ -30,6 +31,38 @@ import {
   TelegramLogoSvg,
 } from './BrandLogos';
 import { ItemThumbnail } from './FileIcon';
+
+const LibraryAlbumItemTile: React.FC<{
+  item: NxItem;
+  showThumb: boolean;
+  onOpen: () => void;
+  onRemove: () => void;
+}> = ({ item, showThumb, onOpen, onRemove }) => {
+  const { handlers: longPressHandlers, consumeLongPress } = useLongPressPreview(onOpen);
+  return (
+    <div
+      {...longPressHandlers}
+      onClick={() => {
+        if (consumeLongPress()) return;
+        onOpen();
+      }}
+      className="relative aspect-square rounded-xl border border-[var(--nx-border)] overflow-hidden cursor-pointer bg-[var(--nx-surface-variant)]/30"
+    >
+      <ItemThumbnail item={item} showThumb={showThumb} size="lg" />
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onRemove();
+        }}
+        className="absolute top-1.5 right-1.5 p-1 rounded-md bg-black/60 text-white hover:bg-black/80"
+        title="Keluarkan dari album"
+      >
+        <X className="w-3 h-3" />
+      </button>
+    </div>
+  );
+};
 
 export const LibraryView: React.FC = () => {
   const {
@@ -62,10 +95,21 @@ export const LibraryView: React.FC = () => {
     linkConfig,
     isActionBusy,
     runGuarded,
+    registerBackHandler,
   } = useNexora();
 
   const [newAlbumName, setNewAlbumName] = useState('');
   const [selectedAlbumId, setSelectedAlbumId] = useState<string | null>(null);
+
+  useEffect(() => {
+    return registerBackHandler('library_selected_album', 70, () => {
+      if (selectedAlbumId !== null) {
+        setSelectedAlbumId(null);
+        return true;
+      }
+      return false;
+    });
+  }, [registerBackHandler, selectedAlbumId]);
 
   const freeableCount = useMemo(
     () =>
@@ -482,24 +526,13 @@ export const LibraryView: React.FC = () => {
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 {selectedAlbumItems.map((it) => (
-                  <div
+                  <LibraryAlbumItemTile
                     key={getUniqueMediaKey(it)}
-                    onClick={() => openViewer(it)}
-                    className="relative aspect-square rounded-xl border border-[var(--nx-border)] overflow-hidden cursor-pointer bg-[var(--nx-surface-variant)]/30"
-                  >
-                    <ItemThumbnail item={it} showThumb={settings.showThumbs} size="lg" />
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        removeItemFromAlbum(selectedAlbum.id, it.id);
-                      }}
-                      className="absolute top-1.5 right-1.5 p-1 rounded-md bg-black/60 text-white hover:bg-black/80"
-                      title="Keluarkan dari album"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
+                    item={it}
+                    showThumb={settings.showThumbs}
+                    onOpen={() => openViewer(it)}
+                    onRemove={() => removeItemFromAlbum(selectedAlbum.id, it.id)}
+                  />
                 ))}
               </div>
             )}

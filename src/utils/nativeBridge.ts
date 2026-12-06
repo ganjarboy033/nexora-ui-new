@@ -162,6 +162,26 @@ interface NexoraDevicePluginInterface {
     title?: string;
     subtitle?: string;
   }): Promise<{ authenticated: boolean; fallbackPin?: boolean; unsupported?: boolean; error?: string }>;
+  requestNotificationPermission(): Promise<{ granted: boolean }>;
+  startTransferForegroundService(options: {
+    title: string;
+    subtitle: string;
+    progress?: number;
+    indeterminate?: boolean;
+    mode?: 'backup' | 'upload' | 'download';
+  }): Promise<{ started: boolean; error?: string }>;
+  updateTransferForegroundService(options: {
+    title: string;
+    subtitle: string;
+    progress?: number;
+    indeterminate?: boolean;
+    mode?: 'backup' | 'upload' | 'download';
+  }): Promise<void>;
+  stopTransferForegroundService(): Promise<void>;
+  addListener(
+    eventName: 'transferCancelled',
+    listenerFunc: (payload: { reason?: string }) => void
+  ): Promise<PluginListenerHandle>;
 }
 
 interface NexoraCloudHttpPluginInterface {
@@ -336,6 +356,38 @@ export function deviceSaveToDownloads(options: Parameters<NexoraDevicePluginInte
 
 export function deviceAuthenticateBiometric(title?: string, subtitle?: string) {
   return NexoraDevice.authenticateBiometric({ title, subtitle });
+}
+
+export function deviceRequestNotifPermission() {
+  return NexoraDevice.requestNotificationPermission();
+}
+
+export function deviceStartTransferService(options: {
+  title: string;
+  subtitle: string;
+  progress?: number;
+  indeterminate?: boolean;
+  mode?: 'backup' | 'upload' | 'download';
+}) {
+  return NexoraDevice.startTransferForegroundService(options);
+}
+
+export function deviceUpdateTransferService(options: {
+  title: string;
+  subtitle: string;
+  progress?: number;
+  indeterminate?: boolean;
+  mode?: 'backup' | 'upload' | 'download';
+}) {
+  return NexoraDevice.updateTransferForegroundService(options);
+}
+
+export function deviceStopTransferService() {
+  return NexoraDevice.stopTransferForegroundService();
+}
+
+export function onDeviceTransferCancelled(cb: (payload: { reason?: string }) => void) {
+  return NexoraDevice.addListener('transferCancelled', cb);
 }
 
 export function nativeHttpRequest(options: Parameters<NexoraCloudHttpPluginInterface['request']>[0]) {

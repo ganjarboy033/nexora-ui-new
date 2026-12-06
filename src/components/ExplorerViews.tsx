@@ -52,8 +52,10 @@ import {
   NEXORA_ACCENT_PRESETS,
   sourceLabel,
 } from '../utils/theme';
+import { useLongPressPreview } from '../utils/useLongPressPreview';
 import { DataBackupCredentialsPanel } from './CredentialInputs';
 import { ItemThumbnail } from './FileIcon';
+import { PWAInstallButton } from './PwaControls';
 
 const FILTER_CHIPS: Array<{ key: ExplorerFilter; label: string }> = [
   { key: 'all', label: 'Semua' },
@@ -100,9 +102,14 @@ export const BatchActionBar: React.FC<{
 
   return (
     <div className="mb-3 px-3.5 py-2.5 rounded-xl bg-[var(--nx-primary)] text-white flex flex-wrap items-center gap-2 justify-between">
-      <span className="text-xs font-bold tabular-nums">
-        {selectedIds.size} item dipilih
-      </span>
+      <div className="flex flex-col">
+        <span className="text-xs font-bold tabular-nums">
+          {selectedIds.size} item dipilih
+        </span>
+        <span className="text-[10.5px] text-white/80">
+          Tekan lama item untuk pratinjau tanpa batal pilih
+        </span>
+      </div>
       <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
@@ -229,6 +236,150 @@ interface ExplorerProps {
   onMoveCopy: (targets: NxItem[], copy: boolean) => void;
   onDelete: (targets: NxItem[]) => void;
 }
+
+const FilesGridItemCard: React.FC<{
+  item: NxItem;
+  batchMode: boolean;
+  checked: boolean;
+  showThumbs: boolean;
+  onToggleSelect: () => void;
+  onActivate: () => void;
+  onPreview: () => void;
+  onOpenMenu: () => void;
+}> = ({
+  item,
+  batchMode,
+  checked,
+  showThumbs,
+  onToggleSelect,
+  onActivate,
+  onPreview,
+  onOpenMenu,
+}) => {
+  const { handlers: longPressHandlers, consumeLongPress } = useLongPressPreview(onPreview);
+  return (
+    <div
+      {...longPressHandlers}
+      className={`group relative aspect-square rounded-xl border overflow-hidden bg-[var(--nx-surface)] cursor-pointer transition-colors ${
+        checked
+          ? 'border-[var(--nx-primary)] ring-1 ring-[var(--nx-primary)]'
+          : 'border-[var(--nx-border)] hover:border-[var(--nx-primary)]'
+      }`}
+      onClick={() => {
+        if (consumeLongPress()) return;
+        if (batchMode) onToggleSelect();
+        else onActivate();
+      }}
+    >
+      <div className="w-full h-full flex flex-col items-center justify-center p-2">
+        <div className="w-full h-full flex items-center justify-center overflow-hidden rounded-lg bg-[var(--nx-surface-variant)]/40">
+          <ItemThumbnail item={item} showThumb={showThumbs} size="lg" />
+        </div>
+      </div>
+      <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/65 text-white text-[10px] font-medium tabular-nums">
+        {item.isFolder ? `${item.fileCount} file` : formatBytes(item.sizeBytes)}
+      </div>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onOpenMenu();
+        }}
+        className="absolute top-2 right-2 p-1 rounded-md bg-black/50 text-white hover:bg-black/75"
+        aria-label="Menu item"
+      >
+        <MoreVertical className="w-3.5 h-3.5" />
+      </button>
+      {batchMode && (
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={onToggleSelect}
+          onClick={(e) => e.stopPropagation()}
+          className="absolute bottom-9 left-2.5 w-4 h-4 accent-[var(--nx-primary)]"
+        />
+      )}
+      <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 bg-black/65 text-white text-[11px] font-medium truncate">
+        {item.name}
+      </div>
+    </div>
+  );
+};
+
+const FilesListItemRow: React.FC<{
+  item: NxItem;
+  batchMode: boolean;
+  checked: boolean;
+  showThumbs: boolean;
+  rowPadding: string;
+  metaText: string;
+  onToggleSelect: () => void;
+  onActivate: () => void;
+  onPreview: () => void;
+  onOpenMenu: () => void;
+}> = ({
+  item,
+  batchMode,
+  checked,
+  showThumbs,
+  rowPadding,
+  metaText,
+  onToggleSelect,
+  onActivate,
+  onPreview,
+  onOpenMenu,
+}) => {
+  const { handlers: longPressHandlers, consumeLongPress } = useLongPressPreview(onPreview);
+  return (
+    <div
+      {...longPressHandlers}
+      className={`flex items-center gap-3 px-3.5 ${rowPadding} hover:bg-[var(--nx-surface-variant)]/50 transition-colors ${
+        checked ? 'bg-[var(--nx-primary-container)]/35' : ''
+      }`}
+    >
+      {batchMode && (
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={onToggleSelect}
+          className="w-4 h-4 accent-[var(--nx-primary)] shrink-0"
+        />
+      )}
+      <button
+        type="button"
+        onClick={() => {
+          if (consumeLongPress()) return;
+          if (batchMode) onToggleSelect();
+          else onActivate();
+        }}
+        className="flex items-center gap-3 flex-1 min-w-0 text-left"
+      >
+        <div className="w-9 h-9 rounded-lg bg-[var(--nx-primary-container)] flex items-center justify-center shrink-0 overflow-hidden">
+          <ItemThumbnail item={item} showThumb={showThumbs} size="sm" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-[13.5px] font-semibold text-[var(--nx-text)] truncate">
+            {item.name}
+          </div>
+          <div className="text-[11.5px] text-[var(--nx-muted)] truncate tabular-nums">
+            {metaText}
+          </div>
+        </div>
+      </button>
+      <div className="hidden md:block text-xs text-[var(--nx-muted)] tabular-nums shrink-0">
+        {item.dateText || '—'}
+      </div>
+      <button
+        type="button"
+        onClick={onOpenMenu}
+        className="p-1.5 rounded-lg text-[var(--nx-muted)] hover:text-[var(--nx-text)] hover:bg-[var(--nx-surface-variant)] shrink-0"
+        aria-label="Opsi berkas"
+      >
+        <MoreVertical className="w-4 h-4" />
+      </button>
+    </div>
+  );
+};
 
 export const FilesTab: React.FC<ExplorerProps> = ({
   onOpenMenu,
@@ -456,52 +607,26 @@ export const FilesTab: React.FC<ExplorerProps> = ({
           {visibleEntries.map((item) => {
             const checked = selectedIds.has(item.id);
             return (
-              <div
+              <FilesGridItemCard
                 key={getUniqueMediaKey(item)}
-                className={`group relative aspect-square rounded-xl border overflow-hidden bg-[var(--nx-surface)] cursor-pointer transition-colors ${
-                  checked
-                    ? 'border-[var(--nx-primary)] ring-1 ring-[var(--nx-primary)]'
-                    : 'border-[var(--nx-border)] hover:border-[var(--nx-primary)]'
-                }`}
-                onClick={() => {
-                  if (batchMode) toggleSelect(item.id);
-                  else if (item.isFolder)
+                item={item}
+                batchMode={batchMode}
+                checked={checked}
+                showThumbs={settings.showThumbs}
+                onToggleSelect={() => toggleSelect(item.id)}
+                onActivate={() => {
+                  if (item.isFolder) {
                     setFilesFolder(item.folder ? `${item.folder}/${item.name}` : item.name);
+                  } else {
+                    openViewer(item);
+                  }
+                }}
+                onPreview={() => {
+                  if (item.isFolder) onOpenMenu(item);
                   else openViewer(item);
                 }}
-              >
-                <div className="w-full h-full flex flex-col items-center justify-center p-2">
-                  <div className="w-full h-full flex items-center justify-center overflow-hidden rounded-lg bg-[var(--nx-surface-variant)]/40">
-                    <ItemThumbnail item={item} showThumb={settings.showThumbs} size="lg" />
-                  </div>
-                </div>
-                <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/65 text-white text-[10px] font-medium tabular-nums">
-                  {item.isFolder ? `${item.fileCount} file` : formatBytes(item.sizeBytes)}
-                </div>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenMenu(item);
-                  }}
-                  className="absolute top-2 right-2 p-1 rounded-md bg-black/50 text-white hover:bg-black/75"
-                  aria-label="Menu item"
-                >
-                  <MoreVertical className="w-3.5 h-3.5" />
-                </button>
-                {batchMode && (
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => toggleSelect(item.id)}
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute bottom-9 left-2.5 w-4 h-4 accent-[var(--nx-primary)]"
-                  />
-                )}
-                <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 bg-black/65 text-white text-[11px] font-medium truncate">
-                  {item.name}
-                </div>
-              </div>
+                onOpenMenu={() => onOpenMenu(item)}
+              />
             );
           })}
         </div>
@@ -526,54 +651,28 @@ export const FilesTab: React.FC<ExplorerProps> = ({
             }
 
             return (
-              <div
+              <FilesListItemRow
                 key={getUniqueMediaKey(item)}
-                className={`flex items-center gap-3 px-3.5 ${rowPadding} hover:bg-[var(--nx-surface-variant)]/50 transition-colors ${
-                  checked ? 'bg-[var(--nx-primary-container)]/35' : ''
-                }`}
-              >
-                {batchMode && (
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => toggleSelect(item.id)}
-                    className="w-4 h-4 accent-[var(--nx-primary)] shrink-0"
-                  />
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (batchMode) toggleSelect(item.id);
-                    else if (item.isFolder)
-                      setFilesFolder(item.folder ? `${item.folder}/${item.name}` : item.name);
-                    else openViewer(item);
-                  }}
-                  className="flex items-center gap-3 flex-1 min-w-0 text-left"
-                >
-                  <div className="w-9 h-9 rounded-lg bg-[var(--nx-primary-container)] flex items-center justify-center shrink-0 overflow-hidden">
-                    <ItemThumbnail item={item} showThumb={settings.showThumbs} size="sm" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[13.5px] font-semibold text-[var(--nx-text)] truncate">
-                      {item.name}
-                    </div>
-                    <div className="text-[11.5px] text-[var(--nx-muted)] truncate tabular-nums">
-                      {metaParts.join(' · ')}
-                    </div>
-                  </div>
-                </button>
-                <div className="hidden md:block text-xs text-[var(--nx-muted)] tabular-nums shrink-0">
-                  {item.dateText || '—'}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onOpenMenu(item)}
-                  className="p-1.5 rounded-lg text-[var(--nx-muted)] hover:text-[var(--nx-text)] hover:bg-[var(--nx-surface-variant)] shrink-0"
-                  aria-label="Opsi berkas"
-                >
-                  <MoreVertical className="w-4 h-4" />
-                </button>
-              </div>
+                item={item}
+                batchMode={batchMode}
+                checked={checked}
+                showThumbs={settings.showThumbs}
+                rowPadding={rowPadding}
+                metaText={metaParts.join(' · ')}
+                onToggleSelect={() => toggleSelect(item.id)}
+                onActivate={() => {
+                  if (item.isFolder) {
+                    setFilesFolder(item.folder ? `${item.folder}/${item.name}` : item.name);
+                  } else {
+                    openViewer(item);
+                  }
+                }}
+                onPreview={() => {
+                  if (item.isFolder) onOpenMenu(item);
+                  else openViewer(item);
+                }}
+                onOpenMenu={() => onOpenMenu(item)}
+              />
             );
           })}
         </div>
@@ -691,6 +790,7 @@ export const SettingsTab: React.FC = () => {
     showToast,
     isActionBusy,
     runGuarded,
+    registerBackHandler,
   } = useNexora();
 
   const [activeCategory, setActiveCategory] = useState<SettingsCategoryId | null>(null);
@@ -705,6 +805,16 @@ export const SettingsTab: React.FC = () => {
   const [pinBusy, setPinBusy] = useState(false);
 
   const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    return registerBackHandler('settings_active_category', 65, () => {
+      if (activeCategory !== null) {
+        setActiveCategory(null);
+        return true;
+      }
+      return false;
+    });
+  }, [registerBackHandler, activeCategory]);
 
   const failedCount = transfers.filter((t) => t.status === 'Gagal').length;
   const localPending = useMemo(
@@ -1021,6 +1131,8 @@ export const SettingsTab: React.FC = () => {
                 onOpenGooglePage={() => openPage('google')}
                 onOpenMultiCloudPage={() => openPage('multicloud')}
               />
+
+              <PWAInstallButton />
 
               {/* Startup Prompt + Per-Folder Auto-Backup Rules */}
               <div className="nx-expressive-stack">

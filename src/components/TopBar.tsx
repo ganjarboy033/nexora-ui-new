@@ -18,6 +18,7 @@ import {
 import { useNexora } from '../state/NexoraContext';
 import { SubPageId } from '../types/nexora';
 import { NexoraMonogramSvg } from './BrandLogos';
+import { PWAInstallButton } from './PwaControls';
 
 const PAGE_TITLES: Record<SubPageId, string> = {
   transfer: 'Transfer Manager & Antrean',
@@ -189,6 +190,8 @@ export const TopBar: React.FC = () => {
               <Plus className="w-5 h-5" />
             </button>
           )}
+
+          <PWAInstallButton compact />
 
           <button
             type="button"
