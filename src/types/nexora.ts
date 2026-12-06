@@ -334,6 +334,9 @@ export interface NxSettingsState {
   showCardStatusBadges: boolean;
   timeFormat24h: boolean;
   navLabels: boolean;
+  bottomNavVisible: boolean;
+  topFilterVisible: boolean;
+  topFilterAutoHide: boolean;
   fabVisible: boolean;
   fabLocked: boolean;
   fabPosition: { x: number; y: number } | null;

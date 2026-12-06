@@ -243,6 +243,7 @@ const PhotoTile: React.FC<{
   showStatusBadges: boolean;
   batchMode: boolean;
   checked: boolean;
+  isTourTarget?: boolean;
   onToggleSelect: () => void;
   onOpenViewer: () => void;
   onOpenMenu: () => void;
@@ -254,6 +255,7 @@ const PhotoTile: React.FC<{
   showStatusBadges,
   batchMode,
   checked,
+  isTourTarget,
   onToggleSelect,
   onOpenViewer,
   onOpenMenu,
@@ -298,6 +300,7 @@ const PhotoTile: React.FC<{
     <div
       role="button"
       tabIndex={0}
+      data-tour-target={isTourTarget ? 'first-gallery-item' : undefined}
       style={justifiedStyle}
       {...longPressHandlers}
       onClick={() => {
@@ -475,6 +478,7 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
     nativeAndroid,
     scanDeviceMediaNow,
     registerBackHandler,
+    topFilterCollapsed,
   } = useNexora();
 
   const [renderLimit, setRenderLimit] = useState(24);
@@ -483,13 +487,34 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
   const [inlineAlbumTitle, setInlineAlbumTitle] = useState('');
   const [activeAlbumId, setActiveAlbumId] = useState<string | null>(null);
   const [scrubberBubble, setScrubberBubble] = useState<{
-    topPct: number;
+    thumbY: number;
     label: string;
     time: string;
   } | null>(null);
+  const [capsuleVisible, setCapsuleVisible] = useState(false);
 
   const sectionRefs = useRef<Record<string, HTMLElement | null>>({});
   const scrubberRef = useRef<HTMLDivElement | null>(null);
+  const capsuleFadeTimerRef = useRef<number | null>(null);
+
+  const showFloatingCapsule = (thumbY: number, label: string, time: string) => {
+    setScrubberBubble({ thumbY, label, time });
+    setCapsuleVisible(true);
+    if (capsuleFadeTimerRef.current) {
+      window.clearTimeout(capsuleFadeTimerRef.current);
+    }
+    capsuleFadeTimerRef.current = window.setTimeout(() => {
+      setCapsuleVisible(false);
+    }, 800);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (capsuleFadeTimerRef.current) {
+        window.clearTimeout(capsuleFadeTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const unregPicker = registerBackHandler('gallery_album_picker', 92, () => {
@@ -883,16 +908,37 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
     const idx = Math.min(dayGroups.length - 1, Math.floor(ratio * dayGroups.length));
     const grp = dayGroups[idx];
     if (!grp) return;
-    setScrubberBubble({
-      topPct: ratio * 100,
-      label: grp.dayLabel,
-      time: formatTimeHMS(grp.maxMs),
-    });
+    showFloatingCapsule(clientY, grp.dayLabel, formatTimeHMS(grp.maxMs));
     const node = sectionRefs.current[grp.dayKey];
     if (node) {
       node.scrollIntoView({ behavior: 'auto', block: 'start' });
     }
   };
+
+  useEffect(() => {
+    if (dayGroups.length === 0) return;
+    const onGalleryScroll = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ scrollTop: number; scrollHeight: number; clientHeight: number }>).detail;
+      if (!detail || detail.scrollTop < 12) return;
+      let activeGrp = dayGroups[0];
+      for (const grp of dayGroups) {
+        const el = sectionRefs.current[grp.dayKey];
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        if (r.top <= 185) {
+          activeGrp = grp;
+        } else {
+          break;
+        }
+      }
+      const maxScroll = Math.max(1, detail.scrollHeight - detail.clientHeight);
+      const ratio = Math.max(0, Math.min(1, detail.scrollTop / maxScroll));
+      const approxThumbY = 120 + ratio * Math.max(80, window.innerHeight - 230);
+      showFloatingCapsule(approxThumbY, activeGrp.dayLabel, formatTimeHMS(activeGrp.maxMs));
+    };
+    window.addEventListener('nexora:gallery-scroll', onGalleryScroll);
+    return () => window.removeEventListener('nexora:gallery-scroll', onGalleryScroll);
+  }, [dayGroups]);
 
   const selectedItems = useMemo(
     () => items.filter((i) => selectedIds.has(i.id)),
@@ -930,9 +976,21 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
   ];
 
   const showingAlbumDirectory = galleryMediaTab === 'albums' && !activeAlbum;
+  const hideTopFilterBars =
+    !settings.topFilterVisible ||
+    (settings.topFilterAutoHide && topFilterCollapsed && !batchMode);
 
   return (
-    <div className="relative pb-24 lg:pb-8 space-y-3">
+    <div className={`relative space-y-3 ${settings.bottomNavVisible ? 'pb-24 lg:pb-8' : 'pb-10'}`}>
+      {/* Top Filter Bars Container (Controlled by Kustomisasi & Auto-Hide Scroll) */}
+      {settings.topFilterVisible && (
+        <div
+          className={`space-y-3 transition-all duration-150 origin-top ${
+            hideTopFilterBars
+              ? 'max-h-0 opacity-0 -translate-y-2 overflow-hidden pointer-events-none !mt-0'
+              : 'max-h-[340px] opacity-100 translate-y-0'
+          }`}
+        >
       {/* Primary Horizontal Segmented Media Tabs: Semua | Video Saja | Foto Saja | Album */}
       <div
         role="tablist"
@@ -1089,6 +1147,8 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
               <RotateCcw className="w-3 h-3" /> Ulangi Semua ({statusCounts.failed})
             </button>
           )}
+        </div>
+      )}
         </div>
       )}
 
@@ -1486,7 +1546,7 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
         </div>
       ) : (
         <div className="relative pr-4 sm:pr-6 space-y-5">
-          {dayGroups.map((group) => (
+          {dayGroups.map((group, groupIdx) => (
             <section
               key={group.dayKey}
               ref={(el) => {
@@ -1513,7 +1573,7 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
                     : `grid ${squareCols} gap-2`
                 }
               >
-                {group.items.map((item) => (
+                {group.items.map((item, itemIdx) => (
                   <PhotoTile
                     key={getUniqueMediaKey(item)}
                     item={item}
@@ -1523,6 +1583,7 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
                     showStatusBadges={settings.showCardStatusBadges}
                     batchMode={batchMode}
                     checked={selectedIds.has(item.id)}
+                    isTourTarget={groupIdx === 0 && itemIdx === 0}
                     onToggleSelect={() => toggleSelect(item.id)}
                     onOpenViewer={() => openViewer(item)}
                     onOpenMenu={() => onOpenMenu(item)}
@@ -1552,16 +1613,13 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
                 if (e.buttons === 1) handleScrub(e.clientY);
               }}
               onMouseDown={(e) => handleScrub(e.clientY)}
-              onMouseLeave={() => setScrubberBubble(null)}
-              onMouseUp={() => setScrubberBubble(null)}
               onTouchStart={(e) => {
                 if (e.touches[0]) handleScrub(e.touches[0].clientY);
               }}
               onTouchMove={(e) => {
                 if (e.touches[0]) handleScrub(e.touches[0].clientY);
               }}
-              onTouchEnd={() => setScrubberBubble(null)}
-              className="fixed right-1 sm:right-2.5 top-36 bottom-28 w-4 z-20 flex flex-col justify-between items-center py-2 cursor-ns-resize select-none"
+              className="fixed right-1 sm:right-2.5 top-36 bottom-12 w-4 z-20 flex flex-col justify-between items-center py-2 cursor-ns-resize select-none"
               title="Geser untuk melompat ke tanggal & detik"
             >
               <div className="w-1 h-full rounded-full bg-[var(--nx-border)] relative">
@@ -1575,15 +1633,25 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
                   />
                 ))}
               </div>
+            </div>
+          )}
 
-              {scrubberBubble && (
-                <div
-                  style={{ top: `${scrubberBubble.topPct}%` }}
-                  className="fixed right-8 -translate-y-1/2 px-3 py-1.5 rounded-xl bg-[var(--nx-primary)] text-white text-xs font-bold shadow-lg whitespace-nowrap pointer-events-none tabular-nums"
-                >
-                  {scrubberBubble.label} · {scrubberBubble.time}
-                </div>
-              )}
+          {/* Centered Floating Timeline Date Capsule (z-[60], clamp below status bar, 800ms fade-out) */}
+          {scrubberBubble && (
+            <div
+              style={
+                {
+                  '--thumb-y': `${Math.round(scrubberBubble.thumbY)}px`,
+                  top: 'clamp(115px, var(--thumb-y), calc(100vh - 100px))',
+                  left: '50%',
+                  transform: 'translateX(-50%)',
+                } as React.CSSProperties
+              }
+              className={`fixed z-[60] px-4 py-2 rounded-2xl bg-[var(--nx-primary)] text-white text-xs font-bold shadow-xl border border-white/15 whitespace-nowrap pointer-events-none tabular-nums transition-opacity duration-300 ${
+                capsuleVisible ? 'opacity-100' : 'opacity-0'
+              }`}
+            >
+              {scrubberBubble.label} · {scrubberBubble.time}
             </div>
           )}
         </div>
@@ -1592,7 +1660,7 @@ export const GalleryPhotosView: React.FC<GalleryPhotosViewProps> = ({
       {/* Add to Album Mini Dialog */}
       {albumPickerOpen && (
         <div
-          className="fixed inset-0 z-40 bg-black/50 flex items-center justify-center p-4"
+          className="fixed inset-0 z-[98] bg-black/50 flex items-center justify-center p-4"
           onClick={() => setAlbumPickerOpen(false)}
         >
           <div

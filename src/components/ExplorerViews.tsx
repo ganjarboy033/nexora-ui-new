@@ -949,9 +949,9 @@ export const SettingsTab: React.FC = () => {
         },
       },
       {
-        label: 'Kustomisasi Wallpaper, Transparansi & Radius Kartu',
-        sub: 'Tema gelap/terang, wallpaper transparan, radius dinamis & FAB',
-        kw: 'tema lavender wallpaper transparansi blur radius kartu dinamis fab melayang',
+        label: 'Kustomisasi Wallpaper, Bar Navigasi & Radius Kartu',
+        sub: 'Tema gelap/terang, bar navigasi bawah, bar filter atas & radius kartu',
+        kw: 'tema lavender wallpaper transparansi blur radius kartu dinamis bar bawah bar filter auto hide',
         action: () => {
           setSearchTerm('');
           setActiveCategory('appearance');
@@ -1795,30 +1795,26 @@ export const SettingsTab: React.FC = () => {
                   </select>
                 </div>
                 <ToggleRow
-                  title="Tombol Upload Melayang (+ Draggable FAB)"
-                  subtitle="Tampilkan tombol ungu (+) yang dapat digeser bebas di layar"
-                  checked={settings.fabVisible}
-                  onChange={() => updateSettings({ fabVisible: !settings.fabVisible })}
+                  title="Tampilkan Bar Navigasi Bawah"
+                  subtitle="Default OFF agar layar galeri lega; saat mati gunakan tombol '+' atas atau Drawer Kiri"
+                  checked={settings.bottomNavVisible}
+                  onChange={() => updateSettings({ bottomNavVisible: !settings.bottomNavVisible })}
                 />
                 <ToggleRow
-                  title="Kunci Posisi Tombol Melayang"
-                  subtitle="Mencegah tombol + tergeser tanpa sengaja"
-                  checked={settings.fabLocked}
-                  onChange={() => updateSettings({ fabLocked: !settings.fabLocked })}
+                  title="Tampilkan Bar Filter Atas"
+                  subtitle="Menampilkan tab tipe media, cakupan sumber, dan filter status di atas galeri"
+                  checked={settings.topFilterVisible}
+                  onChange={() => updateSettings({ topFilterVisible: !settings.topFilterVisible })}
                 />
-                {settings.fabPosition && (
-                  <div className="nx-expressive-item px-4 py-3 flex items-center justify-between">
-                    <span className="text-xs text-[var(--nx-muted)]">
-                      Posisi FAB tersimpan kustom
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => updateSettings({ fabPosition: null })}
-                      className="px-3 py-1.5 rounded-xl border border-[var(--nx-border)] text-xs font-semibold hover:bg-[var(--nx-surface-variant)]"
-                    >
-                      Reset Posisi FAB
-                    </button>
-                  </div>
+                {settings.topFilterVisible && (
+                  <ToggleRow
+                    title="Auto-Hide Bar Filter Atas Saat Scroll"
+                    subtitle="Otomatis tersembunyi saat menggulir ke bawah dan muncul kembali saat scroll ke atas"
+                    checked={settings.topFilterAutoHide}
+                    onChange={() =>
+                      updateSettings({ topFilterAutoHide: !settings.topFilterAutoHide })
+                    }
+                  />
                 )}
               </div>
 

@@ -1297,9 +1297,10 @@ export const CustomizePage: React.FC = () => {
             [
               ['showThumbs', 'Tampilkan pratinjau thumbnail gambar'],
               ['showTags', 'Tampilkan label Favorit / Arsip / Offline'],
-              ['navLabels', 'Tampilkan teks label navigasi'],
-              ['fabVisible', 'Tampilkan tombol Upload cepat (FAB)'],
-              ['fabLocked', 'Kunci posisi tombol FAB'],
+              ['bottomNavVisible', 'Tampilkan Bar Navigasi Bawah (Default: OFF)'],
+              ['topFilterVisible', 'Tampilkan Bar Filter Atas di Galeri'],
+              ['topFilterAutoHide', 'Auto-Hide Bar Filter Atas saat scroll ke bawah'],
+              ['navLabels', 'Tampilkan teks label di bar navigasi bawah'],
               ['showTdPill', 'Tampilkan status Telegram TDLib di sidebar'],
               ['showGooglePill', 'Tampilkan status Google Drive di sidebar'],
               ['wifiOnly', 'Batasi sinkronisasi besar hanya saat Wi-Fi'],

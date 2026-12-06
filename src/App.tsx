@@ -1,10 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookMarked,
   CloudUpload,
   FolderLock,
   Image as ImageIcon,
-  Layers,
-  Plus,
   Search,
   X,
 } from 'lucide-react';
@@ -18,6 +17,7 @@ import { SafeVaultView } from './components/SafeVaultView';
 import { SearchView } from './components/SearchView';
 import { SharingCloudView } from './components/SharingCloudView';
 import { Sidebar } from './components/Sidebar';
+import { SpotlightOnboarding } from './components/SpotlightOnboarding';
 import { SubPageHost } from './components/SubPageHost';
 import { TopBar } from './components/TopBar';
 import { OfflineIndicator } from './components/PwaControls';
@@ -33,7 +33,7 @@ const NexoraShell: React.FC = () => {
     closeAllPages,
     items,
     settings,
-    updateSettings,
+    setTopFilterCollapsed,
     openDestinationSheet,
     registerBackHandler,
     vaultHydrated,
@@ -44,6 +44,7 @@ const NexoraShell: React.FC = () => {
 
   const [modal, setModal] = useState<ModalState>({ type: 'none' });
   const [customWallpaperUrl, setCustomWallpaperUrl] = useState<string | null>(null);
+  const lastScrollTopRef = useRef(0);
 
   useEffect(() => {
     return registerBackHandler('app_action_modal', 100, () => {
@@ -93,64 +94,33 @@ const NexoraShell: React.FC = () => {
     !subPage &&
     tab === 'photos';
 
-  // Draggable Floating Purple '+' FAB state
-  const dragRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    originX: number;
-    originY: number;
-    moved: boolean;
-  } | null>(null);
-  const [liveDragPos, setLiveDragPos] = useState<{ x: number; y: number } | null>(null);
+  const handleMainScroll = (e: React.UIEvent<HTMLElement>) => {
+    const el = e.currentTarget;
+    const currentTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
 
-  const effectiveFabPos = liveDragPos ?? settings.fabPosition;
-
-  const handleFabPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-    if (settings.fabLocked) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dragRef.current = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      originX: rect.left,
-      originY: rect.top,
-      moved: false,
-    };
-  };
-
-  const handleFabPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
-    const d = dragRef.current;
-    if (!d || d.pointerId !== e.pointerId || settings.fabLocked) return;
-    const dx = e.clientX - d.startX;
-    const dy = e.clientY - d.startY;
-    if (Math.hypot(dx, dy) > 6) {
-      d.moved = true;
-    }
-    if (!d.moved) return;
-    const pad = 12;
-    const fabSize = 56;
-    const maxX = Math.max(pad, window.innerWidth - fabSize - pad);
-    const maxY = Math.max(pad, window.innerHeight - fabSize - (window.innerWidth < 1024 ? 86 : pad));
-    const nx = Math.max(pad, Math.min(maxX, d.originX + dx));
-    const ny = Math.max(pad, Math.min(maxY, d.originY + dy));
-    setLiveDragPos({ x: nx, y: ny });
-  };
-
-  const handleFabPointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
-    const d = dragRef.current;
-    if (d && d.pointerId === e.pointerId) {
-      if (d.moved && liveDragPos) {
-        updateSettings({ fabPosition: liveDragPos });
+    if (tab === 'photos' && !subPage) {
+      if (settings.topFilterVisible && settings.topFilterAutoHide) {
+        if (currentTop > 48 && currentTop - prevTop > 10) {
+          setTopFilterCollapsed(true);
+        } else if (currentTop <= 16 || prevTop - currentTop > 8) {
+          setTopFilterCollapsed(false);
+        }
       } else {
-        openDestinationSheet('upload');
+        setTopFilterCollapsed(false);
       }
-      setLiveDragPos(null);
-      dragRef.current = null;
-      return;
+
+      window.dispatchEvent(
+        new CustomEvent('nexora:gallery-scroll', {
+          detail: {
+            scrollTop: currentTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+          },
+        })
+      );
     }
-    openDestinationSheet('upload');
+    lastScrollTopRef.current = currentTop;
   };
 
   const isPhotos = tab === 'photos';
@@ -211,7 +181,10 @@ const NexoraShell: React.FC = () => {
         <div className="flex-1 min-w-0 flex flex-col h-full">
           <TopBar />
 
-          <main className="flex-1 overflow-y-auto px-3 sm:px-4 lg:px-6 py-3.5">
+          <main
+            onScroll={handleMainScroll}
+            className="flex-1 overflow-y-auto px-3 sm:px-4 lg:px-6 py-3.5"
+          >
             {showStartupBackupCard && (
               <div className="nx-expressive-card mb-4 p-3.5 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0">
@@ -282,40 +255,8 @@ const NexoraShell: React.FC = () => {
         </div>
       </div>
 
-      {/* Draggable Floating Purple '+' Upload FAB */}
-      {!subPage && tab !== 'settings' && settings.fabVisible && (
-        <button
-          type="button"
-          onPointerDown={handleFabPointerDown}
-          onPointerMove={handleFabPointerMove}
-          onPointerUp={handleFabPointerUp}
-          onClick={(e) => {
-            if (settings.fabLocked) {
-              e.preventDefault();
-              openDestinationSheet('upload');
-            }
-          }}
-          style={
-            effectiveFabPos
-              ? { left: `${effectiveFabPos.x}px`, top: `${effectiveFabPos.y}px` }
-              : undefined
-          }
-          className={`fixed z-30 w-14 h-14 rounded-2xl bg-[var(--nx-primary)] text-white shadow-lg hover:opacity-95 active:scale-95 transition-transform flex items-center justify-center touch-none ${
-            effectiveFabPos ? '' : 'bottom-24 lg:bottom-6 right-4 lg:right-6'
-          }`}
-          title={
-            settings.fabLocked
-              ? 'Upload ke Cloud (Posisi dikunci)'
-              : 'Upload ke Cloud (Seret untuk memindahkan)'
-          }
-          aria-label="Upload atau pilih destinasi cloud"
-        >
-          <Plus className="w-6 h-6" strokeWidth={2.5} />
-        </button>
-      )}
-
-      {/* Mobile Floating Lavender Capsule Bottom Navigation (4 Tabs: Foto, Aman, Album, Cari) */}
-      {!subPage && tab !== 'settings' && (
+      {/* Optional Mobile Bottom Navigation Capsule (Default: OFF, enabled via Kustomisasi, z-30 below Drawer z-90) */}
+      {!subPage && tab !== 'settings' && settings.bottomNavVisible && (
         <nav
           aria-label="Navigasi utama"
           className={`lg:hidden fixed bottom-3 inset-x-3 max-w-md mx-auto h-16 z-30 rounded-full border border-[var(--nx-border)] shadow-xl grid grid-cols-4 px-2 ${
@@ -324,9 +265,9 @@ const NexoraShell: React.FC = () => {
         >
           {(
             [
-              ['photos', 'Galeri', ImageIcon, isPhotos],
+              ['photos', 'Foto', ImageIcon, isPhotos],
               ['aman', 'Aman', FolderLock, isAman],
-              ['album', 'Album', Layers, isAlbum],
+              ['album', 'Album', BookMarked, isAlbum],
               ['cari', 'Cari', Search, isCari],
             ] as const
           ).map(([key, label, Icon, active]) => (
@@ -370,6 +311,9 @@ const NexoraShell: React.FC = () => {
       {/* Context Sheets & Dialogs */}
       <ActionModals modal={modal} setModal={setModal} />
 
+      {/* 3-Step Interactive Spotlight Onboarding */}
+      <SpotlightOnboarding />
+
       {/* Offline Status Indicator */}
       <OfflineIndicator />
 
@@ -377,7 +321,9 @@ const NexoraShell: React.FC = () => {
       {toast && (
         <div
           role="status"
-          className="fixed bottom-24 lg:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-[#1E192B] text-white text-xs font-medium shadow-xl border border-white/10 max-w-[90vw] text-center"
+          className={`fixed left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-[#1E192B] text-white text-xs font-medium shadow-xl border border-white/10 max-w-[90vw] text-center ${
+            settings.bottomNavVisible ? 'bottom-24 lg:bottom-6' : 'bottom-6'
+          }`}
         >
           {toast}
         </div>

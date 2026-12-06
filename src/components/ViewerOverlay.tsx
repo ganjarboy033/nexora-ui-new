@@ -302,7 +302,7 @@ export const ViewerOverlay: React.FC<ViewerOverlayProps> = ({ onDelete, onShowIn
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#0B0912] text-[#F1EFF8] flex flex-col select-none"
+      className="fixed inset-0 z-[96] bg-[#0B0912] text-[#F1EFF8] flex flex-col select-none"
       role="dialog"
       aria-modal="true"
       aria-label={`Pratinjau ${viewerItem.name}`}

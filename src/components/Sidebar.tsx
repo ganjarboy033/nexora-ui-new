@@ -3,6 +3,7 @@ import {
   Archive,
   ArrowUpDown,
   BookMarked,
+  Compass,
   CopyCheck,
   Database,
   FolderKanban,
@@ -54,6 +55,7 @@ export const Sidebar: React.FC = () => {
     switchChannelIndex,
     setGalleryScope,
     setOtherCloudKind,
+    startOnboarding,
   } = useNexora();
 
   const totalBytes = Object.values(bytesBySource).reduce((a, b) => a + b, 0);
@@ -85,10 +87,15 @@ export const Sidebar: React.FC = () => {
         : 'text-[var(--nx-text)] hover:bg-[var(--nx-surface-variant)]'
     }`;
 
+  const isPhotos = !subPage && tab === 'photos';
+  const isAman = !subPage && tab === 'aman';
+  const isAlbum = !subPage && (tab === 'album' || tab === 'library');
+  const isCari = !subPage && (tab === 'cari' || tab === 'search');
+
   const content = (
     <aside className="flex flex-col h-full w-[264px] bg-[var(--nx-surface)] border-r border-[var(--nx-border)] select-none">
-      {/* Header */}
-      <div className="p-4 border-b border-[var(--nx-border)] bg-[var(--nx-surface-variant)]/40">
+      {/* Header + Account Status + Combined Storage + 4-Icon Main Tab Grid */}
+      <div className="p-4 border-b border-[var(--nx-border)] bg-[var(--nx-surface-variant)]/40 shrink-0">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <NexoraMonogramSvg className="w-8 h-8 shrink-0" />
@@ -181,10 +188,36 @@ export const Sidebar: React.FC = () => {
             )}
           </div>
         </div>
+
+        {/* Always-Visible Primary 4-Icon Tab Grid Right Below Storage Bar */}
+        <div className="mt-3 grid grid-cols-4 gap-1.5" aria-label="Tab utama cepat">
+          {(
+            [
+              ['photos', 'Foto', ImageIcon, isPhotos],
+              ['aman', 'Aman', FolderLock, isAman],
+              ['album', 'Album', BookMarked, isAlbum],
+              ['cari', 'Cari', Search, isCari],
+            ] as const
+          ).map(([key, label, Icon, active]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => goTab(key)}
+              className={`min-h-[48px] px-1 py-1.5 rounded-xl border flex flex-col items-center justify-center gap-1 text-[10.5px] font-bold transition-colors ${
+                active
+                  ? 'bg-[var(--nx-primary)] border-[var(--nx-primary)] text-white shadow-xs'
+                  : 'bg-[var(--nx-surface)] border-[var(--nx-border)] text-[var(--nx-text)] hover:border-[var(--nx-primary)]/60'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span className="leading-none whitespace-nowrap">{label}</span>
+            </button>
+          ))}
+        </div>
       </div>
 
-      {/* Scrollable Navigation */}
-      <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-4">
+      {/* Scrollable Navigation with Generous Bottom Padding (pb-24) */}
+      <nav className="flex-1 overflow-y-auto px-2.5 pt-3 pb-24 space-y-4">
         <div>
           <div className="px-3 pb-1 text-[11px] font-semibold text-[var(--nx-muted)]">
             Navigasi Utama
@@ -193,7 +226,7 @@ export const Sidebar: React.FC = () => {
             <button
               type="button"
               onClick={() => goTab('photos')}
-              className={navItemClass(!subPage && tab === 'photos')}
+              className={navItemClass(isPhotos)}
             >
               <ImageIcon className="w-4 h-4 shrink-0" />
               <span className="flex-1 truncate">Galeri & Berkas</span>
@@ -201,7 +234,7 @@ export const Sidebar: React.FC = () => {
             <button
               type="button"
               onClick={() => goTab('aman')}
-              className={navItemClass(!subPage && tab === 'aman')}
+              className={navItemClass(isAman)}
             >
               <FolderLock className="w-4 h-4 shrink-0" />
               <span className="flex-1 truncate">Folder Aman (PIN)</span>
@@ -209,7 +242,7 @@ export const Sidebar: React.FC = () => {
             <button
               type="button"
               onClick={() => goTab('album')}
-              className={navItemClass(!subPage && (tab === 'album' || tab === 'library'))}
+              className={navItemClass(isAlbum)}
             >
               <BookMarked className="w-4 h-4 shrink-0" />
               <span className="flex-1 truncate">Album & Cloud</span>
@@ -217,7 +250,7 @@ export const Sidebar: React.FC = () => {
             <button
               type="button"
               onClick={() => goTab('cari')}
-              className={navItemClass(!subPage && (tab === 'cari' || tab === 'search'))}
+              className={navItemClass(isCari)}
             >
               <Search className="w-4 h-4 shrink-0" />
               <span className="flex-1 truncate">Cari & Filter Detik</span>
@@ -433,6 +466,14 @@ export const Sidebar: React.FC = () => {
             </button>
             <button
               type="button"
+              onClick={startOnboarding}
+              className={navItemClass(false)}
+            >
+              <Compass className="w-4 h-4 shrink-0" />
+              <span className="flex-1 truncate">Panduan Navigasi</span>
+            </button>
+            <button
+              type="button"
               onClick={() => goPage('debug')}
               className={navItemClass(subPage === 'debug')}
             >
@@ -455,10 +496,12 @@ export const Sidebar: React.FC = () => {
 
   return (
     <>
-      <div className="hidden lg:block h-full shrink-0">{content}</div>
+      <div className="hidden lg:block h-full shrink-0" data-tour-target="drawer-desktop">
+        {content}
+      </div>
 
       {drawerOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+        <div className="fixed inset-0 z-[90] lg:hidden flex">
           <div
             className="fixed inset-0 bg-black/50"
             onClick={() => setDrawerOpen(false)}

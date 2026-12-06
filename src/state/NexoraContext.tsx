@@ -161,7 +161,10 @@ export const DEFAULT_SETTINGS: NxSettingsState = {
   showCardStatusBadges: true,
   timeFormat24h: true,
   navLabels: true,
-  fabVisible: true,
+  bottomNavVisible: false,
+  topFilterVisible: true,
+  topFilterAutoHide: true,
+  fabVisible: false,
   fabLocked: false,
   fabPosition: null,
   showGooglePill: true,
@@ -403,6 +406,17 @@ interface NexoraContextValue {
   closeAllPages: () => void;
   drawerOpen: boolean;
   setDrawerOpen: (open: boolean) => void;
+  plusDropdownOpen: boolean;
+  setPlusDropdownOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
+  createAlbumDialogOpen: boolean;
+  setCreateAlbumDialogOpen: (open: boolean) => void;
+  topFilterCollapsed: boolean;
+  setTopFilterCollapsed: (collapsed: boolean) => void;
+  onboardingOpen: boolean;
+  onboardingStep: 1 | 2 | 3;
+  setOnboardingStep: (step: 1 | 2 | 3) => void;
+  startOnboarding: () => void;
+  completeOnboarding: () => void;
   registerBackHandler: (id: string, priority: number, fn: () => boolean) => () => void;
   toast: string | null;
   showToast: (msg: string) => void;
@@ -849,6 +863,11 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [tab, setTabState] = useState<MainTab>(initial.settings.startTab || 'photos');
   const [pageStack, setPageStack] = useState<SubPageId[]>([]);
   const [drawerOpen, setDrawerOpenState] = useState(false);
+  const [plusDropdownOpen, setPlusDropdownOpenState] = useState(false);
+  const [createAlbumDialogOpen, setCreateAlbumDialogOpenState] = useState(false);
+  const [topFilterCollapsed, setTopFilterCollapsed] = useState(false);
+  const [onboardingOpen, setOnboardingOpenState] = useState(false);
+  const [onboardingStep, setOnboardingStep] = useState<1 | 2 | 3>(1);
   const [toast, setToast] = useState<string | null>(null);
   const nativeAndroid = useMemo(() => isNativeAndroid(), []);
   const [deviceStorageStats, setDeviceStorageStats] = useState<DeviceStorageStats | null>(null);
@@ -890,6 +909,91 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [pushHistoryMarker]
   );
 
+  const setPlusDropdownOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setPlusDropdownOpenState((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next;
+        if (resolved && !prev) pushHistoryMarker('plus_dropdown');
+        return resolved;
+      });
+    },
+    [pushHistoryMarker]
+  );
+
+  const setCreateAlbumDialogOpen = useCallback(
+    (open: boolean) => {
+      setCreateAlbumDialogOpenState((prev) => {
+        if (open && !prev) pushHistoryMarker('create_album_dialog');
+        return open;
+      });
+    },
+    [pushHistoryMarker]
+  );
+
+  const completeOnboarding = useCallback(() => {
+    setOnboardingOpenState(false);
+    try {
+      localStorage.setItem('nexora_onboarding_done', '1');
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const startOnboarding = useCallback(() => {
+    setDrawerOpenState(false);
+    setPlusDropdownOpenState(false);
+    setPageStack([]);
+    setTabState('photos');
+    setOnboardingStep(1);
+    setOnboardingOpenState(true);
+    pushHistoryMarker('onboarding_spotlight');
+  }, [pushHistoryMarker]);
+
+  useEffect(() => {
+    if (typeof localStorage === 'undefined') return;
+    if (localStorage.getItem('nexora_onboarding_done') === '1') return;
+    const timer = window.setTimeout(() => {
+      setOnboardingStep(1);
+      setOnboardingOpenState(true);
+    }, 380);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    const unregPlus = registerBackHandler('topbar_plus_dropdown', 80, () => {
+      if (plusDropdownOpen) {
+        setPlusDropdownOpenState(false);
+        return true;
+      }
+      return false;
+    });
+    const unregAlbumDlg = registerBackHandler('create_album_dialog', 100, () => {
+      if (createAlbumDialogOpen) {
+        setCreateAlbumDialogOpenState(false);
+        return true;
+      }
+      return false;
+    });
+    const unregOnboarding = registerBackHandler('onboarding_spotlight', 95, () => {
+      if (onboardingOpen) {
+        completeOnboarding();
+        return true;
+      }
+      return false;
+    });
+    return () => {
+      unregPlus();
+      unregAlbumDlg();
+      unregOnboarding();
+    };
+  }, [
+    registerBackHandler,
+    plusDropdownOpen,
+    createAlbumDialogOpen,
+    onboardingOpen,
+    completeOnboarding,
+  ]);
+
   // Guarded action locks (prevents double-click freezes & duplicate execution)
   const [busyActions, setBusyActions] = useState<Set<string>>(new Set());
 
@@ -907,6 +1011,8 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const setTab = useCallback(
     (nextTab: MainTab) => {
+      setPlusDropdownOpenState(false);
+      setTopFilterCollapsed(false);
       setTabState((prev) => {
         if (prev !== nextTab) {
           if (tabHistoryRef.current[tabHistoryRef.current.length - 1] !== prev) {
@@ -1246,6 +1352,8 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const openPage = useCallback(
     (page: SubPageId) => {
       setDrawerOpenState(false);
+      setPlusDropdownOpenState(false);
+      setTopFilterCollapsed(false);
       setPageStack((prev) => {
         if (prev[prev.length - 1] === page) return prev;
         pushHistoryMarker(`page:${page}`);
@@ -5814,6 +5922,17 @@ export const NexoraProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     closeAllPages,
     drawerOpen,
     setDrawerOpen,
+    plusDropdownOpen,
+    setPlusDropdownOpen,
+    createAlbumDialogOpen,
+    setCreateAlbumDialogOpen,
+    topFilterCollapsed,
+    setTopFilterCollapsed,
+    onboardingOpen,
+    onboardingStep,
+    setOnboardingStep,
+    startOnboarding,
+    completeOnboarding,
     registerBackHandler,
     toast,
     showToast,
